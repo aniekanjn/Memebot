@@ -95,6 +95,21 @@ STRATEGIES: list[StrategySpec] = [
         },
     ),
     StrategySpec(
+        id="launch_survivor",
+        name="Launch, first-minute survivors",
+        summary="Waits 60 seconds after launch. Buys only if the creator has not dumped, 1+ SOL is still flowing in, the creator bought 0.3–2 SOL and has no other launch today. Sells at +30% or −30%, or after 2 minutes.",
+        evidence="Research: 53.6% of creators sell within 60 s; big creator buys go with insider bundles (74.6% of heavily bundled launches rugged); serial launchers graduate 0.5% of coins. Not yet proven to profit.",
+        kind="launch",
+        overrides={
+            "launch_delay_sec": 60, "launch_min_dev_sol": 0.3, "launch_max_dev_sol": 2.0,
+            "launch_max_creator_launches": 1, "launch_min_inflow_sol": 1.0, "launch_require_no_dump": True,
+            "position_size_pct": 1.0, "max_open_positions": 10,
+            "stop_loss_pct": 30, "take_profits": [(1.3, 1.0)],
+            "time_stop_min": 2, "time_stop_min_gain_pct": 100000,
+            "rug_liquidity_drop_pct": 60, "sim_fee_pct": 3.0,
+        },
+    ),
+    StrategySpec(
         id="launch_learned",
         name="Launch sniper, learned",
         summary="Uses the launch rule that made money on newer launches it was not chosen on. Sits idle until such a rule exists. Re-checked every 10 minutes.",

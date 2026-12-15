@@ -390,7 +390,7 @@ def test_app_api(monkeypatch, tmp_path):
         status, state = await get_json(base + "/api/state")
         g = next(x for x in state["strategies"] if x["id"] == "graduate")
         assert status == 200 and g["balance_sol"] == s.starting_balance_sol and state["positions"] == []
-        assert len(state["strategies"]) == 7
+        assert len(state["strategies"]) == 8
 
         # pause / resume
         assert (await post_json(base + "/api/pause", {}))[0] == 200 and b.paused
@@ -628,7 +628,7 @@ def test_strategy_toggles_via_settings(tmp_path):
     ok, _ = app.apply_settings({"STRATEGY_GRADUATE": "0"})
     assert ok and not b.runners["graduate"].enabled
     assert "STRATEGY_GRADUATE=0" in (tmp_path / ".env").read_text()
-    ok, msg = app.apply_settings({k: "0" for k in ("STRATEGY_GRADUATE", "STRATEGY_SURVIVOR", "STRATEGY_SURVIVOR_DAY", "STRATEGY_RUNNER", "STRATEGY_SHORT_MEMES", "STRATEGY_LAUNCH", "STRATEGY_LAUNCH_LEARNED")})
+    ok, msg = app.apply_settings({k: "0" for k in ("STRATEGY_GRADUATE", "STRATEGY_SURVIVOR", "STRATEGY_SURVIVOR_DAY", "STRATEGY_RUNNER", "STRATEGY_SHORT_MEMES", "STRATEGY_LAUNCH", "STRATEGY_LAUNCH_SURVIVOR", "STRATEGY_LAUNCH_LEARNED")})
     assert not ok and "at least one" in msg
     fields = app.settings_payload()
     assert fields[0]["type"] == "bool" and fields[0]["value"] is False
@@ -915,11 +915,12 @@ def test_launch_sniper_trades(monkeypatch, tmp_path):
     b.on_new_token(_launch_ev(dev=0.2, mint="SMALL"))      # creator bought too little
     b.on_new_token(_launch_ev())
     d = b.launch_desk
-    assert d.seen == 2 and d.skipped == 1 and set(d.pending) == {("launch", "L1")}
+    assert d.seen == 2 and d.skipped == 1 and ("launch", "L1") in d.pending
     asyncio.run(d.cycle(b, [r]))
     pos = r.broker.positions["L1"]
     assert pos.entry_price > 3.3e-8                             # bought at the read price plus costs, not the launch price
-    assert "10% above launch price" in d.recent[0]["result"]
+    mine = next(x for x in d.recent if x["mint"] == "L1" and x["strategy"] == "Launch sniper")
+    assert "10% above launch price" in mine["result"]
     assert abs(pos.cost_sol - 0.05) < 1e-9                    # 1% of 5 SOL
     # +30% take profit (measured from the real entry, costs included)
     price["CURVE_L1"] = pos.entry_price * 1.31
@@ -959,7 +960,7 @@ def test_launch_time_stop_graduation_and_missed(monkeypatch, tmp_path):
     assert "B" not in r.broker.positions
     # no price within 10 seconds: missed, nothing bought
     b.on_new_token(_launch_ev("C"))
-    d.pending[("launch", "C")]["_decided"] -= 11
+    d.pending[("launch", "C")]["_ready"] -= 11
     d.shadow["C"]["t0"] -= 11
     asyncio.run(d.cycle(b, [r]))
     assert "C" not in r.broker.positions and d.missed == 1
@@ -1016,27 +1017,35 @@ def test_feed_routes_launches_separately():
 
 
 # ---------- shadow tests and the rule finder ----------
-def test_simulate_exits():
+def test_simulate_entries_and_exits():
     import insights
-    path = [(0, 1.0, False), (2, 1.1, False), (4, 1.45, False), (6, 0.5, False)]
-    res = insights.simulate_exits(path)
-    entry = 1.0 * 1.03
-    assert abs(res["1.3|0.7|120"] - (1.45 * 0.97 / entry - 1)) < 1e-12      # take-profit hit at 1.45
-    assert abs(res["1.5|0.7|120"] - (0.5 * 0.97 / entry - 1)) < 1e-12       # missed 1.5x, stopped at 0.5
-    assert len(res) == len(insights.EXIT_GRID)
-    timed = insights.simulate_exits([(0, 1.0, False), (61, 1.05, False), (130, 1.2, False)])
-    assert abs(timed["2|0.6|60"] - (1.05 * 0.97 / entry - 1)) < 1e-12       # out at the 60 s limit
+    # (seconds, price, graduated, SOL in curve)
+    path = [(0, 1.0, False, 30), (2, 1.1, False, 31), (4, 1.45, False, 33), (30, 1.2, False, 33.2),
+            (32, 1.7, False, 34), (60, 1.0, False, 30.2), (62, 1.4, False, 33), (130, 1.0, False, 30)]
+    sim = insights.simulate(path, dev_sol=1.0, launch_px=1.0)
+    r, f = sim["results"], sim["feats"]
+    e0 = 1.03
+    assert abs(r["0|1.3|0.7|120"] - (1.45 * 0.97 / e0 - 1)) < 1e-12        # instant buy hits +30%
+    e30 = 1.2 * 1.03
+    assert abs(r["30|1.3|0.7|120"] - (1.7 * 0.97 / e30 - 1)) < 1e-12       # buy at 30 s, +30% reached at 1.7
+    assert abs(f["30"]["inflow"] - 3.2) < 1e-12 and not f["30"]["dumped"]
+    assert abs(f["60"]["inflow"] - 0.2) < 1e-12 and f["60"]["dumped"]       # 3.8 SOL pulled out from the peak
+    assert len([k for k in r if k.startswith("0|")]) == len(insights.EXIT_GRID)
 
 
 def _rows(n, edge):
-    """Fake shadow rows: big creator buys win when edge=True, everything loses otherwise."""
+    """Fake shadow rows: first-launch creators who did not dump win when edge=True."""
     import insights
     rows = []
     for i in range(n):
-        dev = 3.5 if i % 2 else 0.4
-        good = edge and dev >= 3
-        res = {insights.exit_key(*k): (0.25 if good else -0.2) for k in insights.EXIT_GRID}
-        rows.append({"ts": i, "dev_sol": dev, "above_pct": 5.0, "hour": 12, "results": res})
+        serial = i % 2 == 0
+        feats = {str(d): {"above": 5.0, "inflow": 1.5, "dumped": False} for d in insights.DELAYS}
+        res = {}
+        for d in insights.DELAYS:
+            for k in insights.EXIT_GRID:
+                good = edge and not serial
+                res[insights.exit_key(d, *k)] = 0.25 if good else -0.2
+        rows.append({"ts": i, "dev_sol": 1.2, "creator_n": 3 if serial else 1, "feats": feats, "results": res})
     return rows
 
 
@@ -1045,37 +1054,102 @@ def test_rule_finder_needs_proof_on_newer_launches():
     few = insights.find_rule(_rows(20, True))
     assert not few["validated"] and few["needed"] > 0
     real = insights.find_rule(_rows(300, True))
-    assert real["validated"] and real["best"]["dev_min"] > 0.4 and real["best"]["test"]["avg"] > 0   # excludes the losers
-    none = insights.find_rule(_rows(300, False))
-    assert not none["validated"]
-    # an edge that only existed in the older launches is rejected
+    assert real["validated"] and real["best"]["creator_max"] == 1 and real["best"]["test"]["avg"] > 0
+    assert real["rules_tested"] > 1000
+    assert not insights.find_rule(_rows(300, False))["validated"]
     rows = _rows(300, True)
-    for r in rows[180:]:
+    for r in rows[180:]:                       # the edge disappears in newer launches
         r["results"] = {k: -0.2 for k in r["results"]}
     assert not insights.find_rule(rows)["validated"]
+    labels = [x["label"] for x in real["by_signal"]]
+    assert "Wait 60 s, creator did not dump" in labels and "Creator launched 2+ today" in labels
+
+
+def _log_rows(store, rows):
+    for r in rows:
+        store.log_shadow({"ts": r["ts"], "mint": "m", "symbol": "s", "dev_sol": r["dev_sol"], "delay_s": 1,
+                          "above_pct": 0, "v_sol": 30, "hour": 12, "results": r["results"], "feats": r["feats"],
+                          "creator": "c", "creator_n": r["creator_n"]})
 
 
 def test_learned_strategy_follows_the_rule(monkeypatch, tmp_path):
-    import json
     import bot as botmod
-    import insights
     b = botmod.Bot(S(db_path=str(tmp_path / "rule.db")))
     learned = b.runners["launch_learned"]
     b.on_new_token(_launch_ev("Z1", dev=5))
     assert ("launch_learned", "Z1") not in b.launch_desk.pending          # idle without a proven rule
-    for r in _rows(300, True):
-        b.store.log_shadow({"ts": r["ts"], "mint": "m", "symbol": "s", "dev_sol": r["dev_sol"], "delay_s": 1,
-                            "above_pct": r["above_pct"], "v_sol": 0, "hour": 12, "results": r["results"]})
+    _log_rows(b.store, _rows(300, True))
     rep = b.refresh_rule()
-    assert rep["validated"] and learned.dynamic["launch_min_dev_sol"] > 0.4
+    assert rep["validated"] and learned.dynamic["launch_max_creator_launches"] == 1
     rs = learned.settings()
-    assert rs.launch_min_dev_sol > 0.4 and rs.take_profits[0][1] == 1.0
-    b.on_new_token(_launch_ev("Z2", dev=5))
-    b.on_new_token(_launch_ev("Z3", dev=0.4))
-    assert ("launch_learned", "Z2") in b.launch_desk.pending and ("launch_learned", "Z3") not in b.launch_desk.pending
+    assert rs.launch_max_creator_launches == 1 and rs.take_profits[0][1] == 1.0
+    ev = _launch_ev("Z2", dev=1.2)
+    ev["traderPublicKey"] = "NEWDEV"
+    b.on_new_token(ev)
+    assert ("launch_learned", "Z2") in b.launch_desk.pending
+    for i in range(2):                                                       # a serial launcher
+        e = _launch_ev(f"S{i}", dev=1.2)
+        e["traderPublicKey"] = "FACTORY"
+        b.on_new_token(e)
+    assert ("launch_learned", "S1") not in b.launch_desk.pending
     b.save_state()
-    assert botmod.Bot(b.s).runners["launch_learned"].dynamic == learned.dynamic     # survives restart
-    assert b.snapshot()["insights"]["validated"]
+    assert botmod.Bot(b.s).runners["launch_learned"].dynamic == learned.dynamic
+
+
+def test_first_minute_survivor_strategy(monkeypatch, tmp_path):
+    import bot as botmod
+    import launch as launchmod
+    curves = {}
+
+    async def fake_read(keys):
+        return {k: dict(curves[k]) for k in keys if k in curves}
+
+    monkeypatch.setattr(launchmod, "read_curves", fake_read)
+    b = botmod.Bot(S(db_path=str(tmp_path / "sv.db")))
+    b.sol_usd = 100.0
+    b.s.strategy_enabled = {"launch": False, "launch_learned": False}
+    r, d = b.runners["launch_survivor"], b.launch_desk
+
+    def launch(mint, dev=1.0, creator=None):
+        e = _launch_ev(mint, dev=dev)
+        e["traderPublicKey"] = creator or ("dev_" + mint)
+        b.on_new_token(e)
+        curves["CURVE_" + mint] = {"price_sol": 3e-8, "v_sol": 31.0, "real_sol": 1, "complete": False, "mcap_sol": 30}
+
+    def tick(mint, v, price):
+        curves["CURVE_" + mint].update(v_sol=v, price_sol=price)
+        asyncio.run(d.cycle(b, b.launch_runners()))
+
+    def age(mint, sec):
+        d.pending[("launch_survivor", mint)]["_ready"] -= sec
+
+    launch("GOOD")
+    tick("GOOD", 31.0, 3e-8)
+    assert ("launch_survivor", "GOOD") in d.pending and not r.broker.positions     # still waiting
+    tick("GOOD", 33.0, 3.4e-8)
+    age("GOOD", 61)
+    tick("GOOD", 33.5, 3.5e-8)
+    assert "GOOD" in r.broker.positions and "flowed in" in d.recent[0]["result"]
+
+    launch("DUMP")
+    tick("DUMP", 34.0, 3.6e-8)
+    age("DUMP", 61)
+    tick("DUMP", 32.5, 3.1e-8)                                                       # 1.5 SOL pulled out
+    assert "DUMP" not in r.broker.positions
+
+    launch("FLAT")
+    tick("FLAT", 31.0, 3e-8)
+    age("FLAT", 61)
+    tick("FLAT", 31.3, 3e-8)                                                         # only +0.3 SOL in
+    assert "FLAT" not in r.broker.positions
+
+    launch("BIG", dev=3.0)                                                           # bundle-sized creator buy
+    assert ("launch_survivor", "BIG") not in d.pending
+    launch("F1", creator="FACTORY")
+    launch("F2", creator="FACTORY")                                                  # creator's second launch today
+    assert ("launch_survivor", "F2") not in d.pending
+    reasons = " ".join(x["result"] for x in d.recent)
+    assert "pulled out" in reasons and "flowed in while waiting" in reasons
 
 
 def test_shadow_launches_are_recorded(monkeypatch, tmp_path):
@@ -1091,10 +1165,10 @@ def test_shadow_launches_are_recorded(monkeypatch, tmp_path):
     monkeypatch.setattr(launchmod, "SHADOW_SECONDS", 0.0)
     b = botmod.Bot(S(db_path=str(tmp_path / "sh.db")))
     b.sol_usd = 100.0
-    b.s.strategy_enabled = {"launch": False, "launch_learned": False}
+    b.s.strategy_enabled = {"launch": False, "launch_learned": False, "launch_survivor": False}
     b.on_new_token(_launch_ev("S1", dev=0.4))                   # below the sniper's 1 SOL, but shadow-tested
     asyncio.run(b.launch_desk.cycle(b, b.launch_runners()))
     asyncio.run(b.launch_desk.cycle(b, b.launch_runners()))
-    row = b.store.db.execute("SELECT dev_sol, above_pct, results FROM launch_shadow").fetchone()
-    assert row and row[0] == 0.4 and abs(row[1] - 0.0) < 1e-6
+    row = b.store.db.execute("SELECT dev_sol, above_pct, results, feats, creator_n FROM launch_shadow").fetchone()
+    assert row and row[0] == 0.4 and abs(row[1] - 0.0) < 1e-6 and row[3] and row[4] == 1
     assert b.launch_desk.shadowed == 1 and not any(r.broker.positions for r in b.launch_runners())

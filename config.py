@@ -87,6 +87,11 @@ class Settings:
     active_hours_utc: tuple | None = None    # (start_hour, end_hour) in UTC, end not included
     launch_min_dev_sol: float = 1.0          # launch strategies: creator's own first buy must be at least this
     launch_max_above_pct: float | None = None  # launch strategies: skip if the fill is this far above launch price
+    launch_delay_sec: float = 0              # launch strategies: wait this long after launch before buying
+    launch_max_dev_sol: float | None = None  # skip launches whose creator bought more than this (bundle sign)
+    launch_max_creator_launches: int | None = None  # skip serial launchers (launches by this creator in 24 h)
+    launch_min_inflow_sol: float | None = None  # SOL that must flow into the curve while waiting
+    launch_require_no_dump: bool = False     # skip if the curve lost a dump-sized amount of SOL while waiting
 
     # Paper-trading costs, per buy and per sell. Research measured 4-10% per round trip
     # (pool fee ~1.25%, terminal/bot fee, priority tip, slippage), so 2% each way is realistic.

@@ -21,7 +21,7 @@ import struct
 import time
 from collections import deque
 
-from insights import simulate_exits
+from insights import DUMP_MIN_SOL, simulate
 from net import post_json
 
 log = logging.getLogger("launch")
@@ -86,6 +86,7 @@ class LaunchDesk:
         self.skipped = 0
         self.missed = 0
         self.shadowed = 0
+        self.creators: dict[str, deque] = {}             # creator wallet -> launch times (last 24 h)
         self.status = "Waiting for new launches"
         self.recent: deque = deque(maxlen=20)
 
@@ -95,17 +96,25 @@ class LaunchDesk:
         mint, curve = ev.get("mint"), ev.get("bondingCurveKey")
         dev_sol = float(ev.get("solAmount") or 0)
         symbol = str(ev.get("symbol") or "?")[:16]
+        creator = str(ev.get("traderPublicKey") or "")
+        now = time.time()
+        creator_n = self._count_creator(creator, now) if creator else 1
         if not mint or not curve:
             self.skipped += 1
             return
         if dev_sol >= SHADOW_MIN_DEV_SOL and len(self.shadow) < SHADOW_MAX and mint not in self.shadow:
-            self.shadow[mint] = {"t0": time.time(), "curve": curve, "dev_sol": dev_sol, "symbol": symbol,
-                                 "launch_px": _launch_price(ev), "path": [], "first": None}
+            self.shadow[mint] = {"t0": now, "curve": curve, "dev_sol": dev_sol, "symbol": symbol,
+                                 "launch_px": _launch_price(ev), "path": [], "first": None,
+                                 "creator": creator, "creator_n": creator_n}
             self.curve_of[mint] = curve
         qualified = False
         for r in runners:
             rs = r.settings()
             if dev_sol < rs.launch_min_dev_sol:
+                continue
+            if rs.launch_max_dev_sol is not None and dev_sol > rs.launch_max_dev_sol:
+                continue
+            if rs.launch_max_creator_launches is not None and creator_n > rs.launch_max_creator_launches:
                 continue
             qualified = True
             entry = {"ts": time.time(), "mint": mint, "symbol": symbol, "dev_sol": dev_sol,
@@ -123,14 +132,26 @@ class LaunchDesk:
                 if not can:
                     entry["result"] = f"Skipped: {why}"
                 else:
-                    entry["result"] = "Buying…"
-                    self.pending[(r.spec.id, mint)] = {**ev, "_decided": time.time(), "_entry": entry}
+                    delay = float(rs.launch_delay_sec or 0)
+                    entry["result"] = f"Waiting {delay:g}s to see if the creator dumps…" if delay else "Buying…"
+                    self.pending[(r.spec.id, mint)] = {**ev, "_decided": now, "_ready": now + delay, "_entry": entry,
+                                                       "_v0": None, "_peak": 0.0}
                     self.curve_of[mint] = curve
             self.recent.appendleft(entry)
         if qualified:
             self.passed += 1
         else:
             self.skipped += 1
+
+    def _count_creator(self, creator: str, now: float) -> int:
+        q = self.creators.setdefault(creator, deque())
+        q.append(now)
+        while q and now - q[0] > 86400:
+            q.popleft()
+        if len(self.creators) > 50_000:            # keep memory bounded on a phone
+            for k in list(self.creators)[:10_000]:
+                self.creators.pop(k, None)
+        return len(q)
 
     async def cycle(self, bot, runners: list) -> None:
         """Every ~2 seconds: fill pending buys, manage open launch trades, record shadow prices."""
@@ -159,16 +180,29 @@ class LaunchDesk:
                 self.pending.pop((sid, mint), None)
                 continue
             if not c:
-                if now - ev["_decided"] > PENDING_TIMEOUT_SEC:
+                if now - ev["_ready"] > PENDING_TIMEOUT_SEC:
                     self.pending.pop((sid, mint), None)
                     self.missed += 1
                     entry["result"] = "Missed: no price in time"
                 continue
+            if ev["_v0"] is None:
+                ev["_v0"] = c["v_sol"]
+            ev["_peak"] = max(ev["_peak"], c["v_sol"])
+            if now < ev["_ready"] and not c["complete"]:
+                continue        # still waiting out the first minute
             self.pending.pop((sid, mint), None)
             if c["complete"] or not sol_usd:
                 entry["result"] = "Missed: " + ("already graduated" if c["complete"] else "waiting for the SOL price")
                 continue
             rs = r.settings()
+            dev_sol = float(ev.get("solAmount") or 0)
+            inflow = c["v_sol"] - ev["_v0"]
+            if rs.launch_require_no_dump and ev["_peak"] - c["v_sol"] >= max(DUMP_MIN_SOL, 0.5 * dev_sol):
+                entry["result"] = f"Skipped: {ev['_peak'] - c['v_sol']:.1f} SOL pulled out while waiting (dump)"
+                continue
+            if rs.launch_min_inflow_sol is not None and inflow < rs.launch_min_inflow_sol:
+                entry["result"] = f"Skipped: only {inflow:+.1f} SOL flowed in while waiting"
+                continue
             launch_px = _launch_price(ev)
             above = (c["price_sol"] / launch_px - 1) * 100 if launch_px else 0.0
             if rs.launch_max_above_pct is not None and above > rs.launch_max_above_pct:
@@ -182,7 +216,8 @@ class LaunchDesk:
                                2 * c["v_sol"] * sol_usd, now=now)
             r.traded.add(mint)
             bot.last_prices[mint] = c["price_sol"]
-            entry["result"] = f"Bought {now - ev['_decided']:.1f}s after launch, {above:+.0f}% above launch price"
+            entry["result"] = (f"Bought {now - ev['_decided']:.0f}s after launch, {above:+.0f}% above launch price"
+                               + (f", {inflow:+.1f} SOL flowed in" if rs.launch_delay_sec else ""))
             bot.store.log_trade(mint, pos.symbol, "buy", pos.tokens, pos.entry_price, pos.cost_sol, 0.0,
                                 f"dev bought {float(ev.get('solAmount') or 0):.2f} SOL, {above:+.0f}% above launch",
                                 strategy=r.spec.id)
@@ -216,7 +251,7 @@ class LaunchDesk:
                 continue
             if sh["first"] is None:
                 sh["first"] = now
-            sh["path"].append((now - sh["first"], c["price_sol"], c["complete"]))
+            sh["path"].append((now - sh["first"], c["price_sol"], c["complete"], c["v_sol"]))
             if (c["complete"] or now - sh["first"] >= SHADOW_SECONDS) and len(sh["path"]) >= 2:
                 self._finish_shadow(bot, mint, sh)
 
@@ -233,10 +268,12 @@ class LaunchDesk:
             return
         p0 = path[0][1]
         above = (p0 / sh["launch_px"] - 1) * 100 if sh["launch_px"] else 0.0
+        sim = simulate(path, sh["dev_sol"], sh["launch_px"])
         bot.store.log_shadow({
             "ts": sh["t0"], "mint": mint, "symbol": sh["symbol"], "dev_sol": sh["dev_sol"],
-            "delay_s": sh["first"] - sh["t0"], "above_pct": above, "v_sol": 0.0,
-            "hour": time.gmtime(sh["t0"]).tm_hour, "results": simulate_exits(path),
+            "delay_s": sh["first"] - sh["t0"], "above_pct": above, "v_sol": path[0][3],
+            "hour": time.gmtime(sh["t0"]).tm_hour, "results": sim["results"], "feats": sim["feats"],
+            "creator": sh["creator"], "creator_n": sh["creator_n"],
         })
         self.shadowed += 1
 

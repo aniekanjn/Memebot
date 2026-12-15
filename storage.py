@@ -25,6 +25,10 @@ class Store:
             );
             """
         )
+        scols = [r[1] for r in self.db.execute("PRAGMA table_info(launch_shadow)")]
+        for col, kind in (("creator", "TEXT"), ("creator_n", "INTEGER"), ("feats", "TEXT")):
+            if col not in scols:
+                self.db.execute(f"ALTER TABLE launch_shadow ADD COLUMN {col} {kind}")
         cols = [r[1] for r in self.db.execute("PRAGMA table_info(trades)")]
         if "strategy" not in cols:  # databases from older versions
             self.db.execute("ALTER TABLE trades ADD COLUMN strategy TEXT DEFAULT 'graduate'")
@@ -49,8 +53,10 @@ class Store:
     def log_shadow(self, row: dict):
         """One shadow-tested launch: its features and the net return of every exit rule."""
         self.db.execute(
-            "INSERT INTO launch_shadow VALUES (?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO launch_shadow (ts, mint, symbol, dev_sol, delay_s, above_pct, v_sol, hour, results, "
+            "creator, creator_n, feats) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
             (row["ts"], row["mint"], row["symbol"], row["dev_sol"], row["delay_s"], row["above_pct"],
-             row["v_sol"], row["hour"], json.dumps(row["results"])),
+             row["v_sol"], row["hour"], json.dumps(row["results"]), row.get("creator", ""),
+             row.get("creator_n", 1), json.dumps(row["feats"]) if "feats" in row else None),
         )
         self.db.commit()

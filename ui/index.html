@@ -542,7 +542,7 @@ function renderWatch(s) {
   if (L) {
     $("launchCount").textContent = L.seen ? `${L.passed} of ${L.seen} qualified` : "";
     const head = `<div class="row"><span class="t">${L.status === "Live" ? "Watching every new Pump.fun coin" : esc(L.status)}</span>
-      <span class="s num">${L.seen} launches seen since start. A coin qualifies when its creator buys at least 1 SOL.${L.missed ? ` ${L.missed} missed because no price arrived in time.` : ""}</span></div>`;
+      <span class="s num">${L.seen} launches seen since start, ${L.shadowed || 0} recorded for the rule finder.${L.missed ? ` ${L.missed} missed because no price arrived in time.` : ""}</span></div>`;
     $("launches").innerHTML = head + (L.recent.length ? L.recent.map((x) => `
       <div class="row"><span class="t">${dexLink(x.mint, x.symbol)}</span><span class="r s num" style="grid-column:auto">${ago(x.ts)}</span>
         <span class="s num">Creator bought ${Number(x.dev_sol).toFixed(2)} SOL. ${esc(x.result)}</span></div>`).join("")
@@ -572,8 +572,14 @@ function bars(obj) {
 
 function pctTxt(v) { return v == null ? "–" : `${v >= 0 ? "+" : "−"}${Math.abs(v * 100).toFixed(1)}%`; }
 function ruleTxt(b) {
-  return `Creator buy ${b.dev_min} SOL or more${b.above_max != null ? `, buy only if under ${b.above_max}% above launch price` : ""}. ` +
-    `Sell at +${Math.round((b.tp - 1) * 100)}% or −${Math.round((1 - b.sl) * 100)}%, or after ${b.hold >= 60 ? b.hold / 60 + " min" : b.hold + " s"}.`;
+  const parts = [];
+  parts.push(b.delay ? `Wait ${b.delay} s after launch` : "Buy at once");
+  parts.push(`creator bought ${b.dev_min}${b.dev_max != null ? "–" + b.dev_max : "+"} SOL`);
+  if (b.creator_max != null) parts.push("creator's first launch today");
+  if (b.no_dump) parts.push("no dump while waiting");
+  if (b.inflow_min != null) parts.push(`${b.inflow_min}+ SOL flowed in`);
+  if (b.above_max != null) parts.push(`under ${b.above_max}% above launch price`);
+  return parts.join(", ") + `. Sell at +${Math.round((b.tp - 1) * 100)}% or −${Math.round((1 - b.sl) * 100)}%, or after ${b.hold >= 60 ? b.hold / 60 + " min" : b.hold + " s"}.`;
 }
 function renderInsights(s) {
   const I = s.insights || {}, L = s.launch || {};
@@ -583,7 +589,7 @@ function renderInsights(s) {
     return;
   }
   const rows = [];
-  rows.push(`<div class="row"><span class="t">${I.launches} launches shadow-tested</span><span class="s">${esc(live.trim())} Each one is replayed against 720 rules, with costs included.</span></div>`);
+  rows.push(`<div class="row"><span class="t">${I.launches} launches shadow-tested</span><span class="s">${esc(live.trim())} Each is replayed against ${I.rules_tested ? I.rules_tested.toLocaleString() : "thousands of"} rules, with costs included.</span></div>`);
   if (I.current && I.current.n) {
     rows.push(`<div class="row"><span class="t">Launch sniper's current rule</span><span class="r num ${I.current.avg >= 0 ? "up" : "down"}">${pctTxt(I.current.avg)} a trade</span>
       <span class="s num">${pct(I.current.win)} won, over ${I.current.n} launches with a 1+ SOL creator buy</span></div>`);
@@ -592,7 +598,7 @@ function renderInsights(s) {
     const b = I.best;
     const verdict = I.validated
       ? `<span class="tag ok">Held up on newer launches</span> "Launch sniper, learned" is now trading this rule.`
-      : `<span class="tag no">Did not hold up yet</span> It made money on older launches but not on newer ones, so it is probably luck. "Launch sniper, learned" stays idle.`;
+      : `<span class="tag no">Not proven yet</span> To count, it must make money on newer launches with 95% confidence, and at least 6 of the 10 best rules must agree. Until then "Launch sniper, learned" stays idle.`;
     rows.push(`<div class="row"><span class="t">Best rule found</span><span class="s">${esc(ruleTxt(b))}</span>
       <span class="s num">Older launches: ${pctTxt(b.train.avg)} a trade (${b.train.n}). Newer launches: ${pctTxt(b.test.avg)} a trade (${b.test.n}).</span>
       <span class="s">${verdict}</span>
@@ -600,9 +606,9 @@ function renderInsights(s) {
   } else if (I.needed) {
     rows.push(`<div class="row"><span class="t">Not enough launches yet</span><span class="s num">About ${I.needed} more needed before rules can be tested fairly.</span></div>`);
   }
-  const table = (title, list) => list.some((x) => x.n) ? `<div class="row"><span class="t">${title}</span><span class="s">Current rule's result per trade</span></div>` +
-    list.filter((x) => x.n).map((x) => `<div class="bar"><div class="bar-top"><span>${esc(x.label)}</span><span class="num ${x.avg >= 0 ? "up" : "down"}">${pctTxt(x.avg)}<span class="s" style="color:var(--muted)">, ${pct(x.win)} won of ${x.n}</span></span></div></div>`).join("") : "";
-  $("insights").innerHTML = rows.join("") + `<div class="bars">${table("By creator's buy", I.by_dev || [])}${table("By how far above launch the bot would buy", I.by_above || [])}</div>`;
+  const table = (title, list) => list.some((x) => x.n) ? `<div class="row"><span class="t">${title}</span><span class="s">Result per trade with the current exits (+30%, −30%, 2 min)</span></div>` +
+    list.filter((x) => x.n).map((x) => `<div class="row"><span class="t" style="font-weight:500">${esc(x.label)}</span><span class="r num ${x.avg >= 0 ? "up" : "down"}">${pctTxt(x.avg)}</span><span class="s num">${pct(x.win)} won, ${x.n} launches</span></div>`).join("") : "";
+  $("insights").innerHTML = rows.join("") + table("Research signals", I.by_signal || []) + table("By creator's buy", I.by_dev || []);
 }
 
 function renderHistory(s) {
