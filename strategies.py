@@ -26,6 +26,7 @@ class StrategySpec:
     summary: str
     evidence: str
     overrides: dict = field(default_factory=dict)
+    kind: str = "spot"          # "spot": buys Pump.fun graduates; "perp_short": shorts meme coin futures
 
     def settings(self, base: Settings) -> Settings:
         return replace(base, **self.overrides)
@@ -72,6 +73,13 @@ STRATEGIES: list[StrategySpec] = [
             "min_change_m5_pct": 1.0, "min_change_h1_pct": 0.0, "max_price_change_h1_pct": 300,
             "stop_loss_pct": 20, "take_profits": [(1.3, 1.0)], "time_stop_min": 120, "time_stop_min_gain_pct": 5,
         },
+    ),
+    StrategySpec(
+        id="short_memes",
+        name="Short big meme coins",
+        summary="Bets against established meme coins on Hyperliquid futures when they are already falling and shorts are being paid. No leverage. Covers at +15% (loss) or −20% (profit).",
+        evidence="Meme coins fell about 48% in 2026 and shorts usually earn funding, but squeezes are common and no independent study proves this profits.",
+        kind="perp_short",
     ),
 ]
 

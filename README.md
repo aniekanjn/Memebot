@@ -81,3 +81,8 @@ python -m pytest -q tests
 - Paper results stay positive after fees over 200+ trades.
 - A separate hot wallet holding only trading money; key kept in `.env`, never shared.
 - Execution through the Jupiter Swap API with tight slippage and MEV protection.
+
+
+## Strategies
+
+Five paper strategies run side by side, each with its own account: Fresh graduates (control), Survivor momentum, Survivor momentum daytime, Big runners, and Short big meme coins (Hyperliquid futures, no leverage, +15% stop, -20% take-profit, funding included). New Pump.fun coins cannot be shorted: nobody lends them and they have no futures.

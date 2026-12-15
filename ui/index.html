@@ -257,6 +257,8 @@
     <h2>Coins being checked <span class="count num" id="watchCount"></span></h2>
     <div class="sheet" id="watchlist"></div>
     <p class="dropped-note num" id="droppedNote"></p>
+    <h2>Meme coin futures <span class="count" id="futStatus"></span></h2>
+    <div class="sheet" id="futures"></div>
     <h2>Recently rejected</h2>
     <div class="sheet" id="rejections"></div>
   </section>
@@ -454,6 +456,21 @@ function renderHome(s) {
   const maxPos = shown.reduce((a, x) => a + x.max_positions, 0);
   $("posCount").textContent = `${pos.length} of ${maxPos}`;
   $("positions").innerHTML = pos.length ? pos.map((p) => {
+    if (p.side === "short") {
+      const lo = p.next_tp, hi = p.stop;                         // take-profit below, stop-loss above
+      const dotPct = Math.min(100, Math.max(0, ((p.multiple - lo) / (hi - lo)) * 100));
+      const entryPct = ((1 - lo) / (hi - lo)) * 100;
+      const cls = p.pnl_sol >= 0 ? "up" : "down";
+      const move = (p.multiple - 1) * 100;
+      return `<div class="pos">
+        <div class="pos-top"><span class="sym">${esc(p.symbol)}</span>${sel ? "" : `<span class="stag">${esc(p.strategy_name)}</span>`}
+          <span class="mult num ${cls}">${move >= 0 ? "+" : "−"}${Math.abs(move).toFixed(1)}%</span></div>
+        <div class="pos-sub num"><span>Shorted ${ago(p.opened_at)} with ${sol(p.cost_sol)} SOL. Price ${move >= 0 ? "up" : "down"} ${Math.abs(move).toFixed(1)}%</span><span class="${cls}">${signed(p.pnl_sol)} SOL</span></div>
+        <div class="track" aria-hidden="true" style="background:linear-gradient(90deg, var(--green-soft), #EEF0F3 30%, #EEF0F3 70%, var(--red-soft))"><span class="entry" style="left:${entryPct}%"></span><span class="dot" style="left:${dotPct}%"></span></div>
+        <div class="track-labels num"><span>Take-profit at −${Math.round((1 - lo) * 100)}%</span><span>Stop-loss at +${Math.round((hi - 1) * 100)}%</span></div>
+        <div class="pos-actions"><button class="btn" type="button" data-sell="${esc(p.mint)}" data-strategy="${esc(p.strategy)}" data-sym="${esc(p.symbol)}">Cover now</button></div>
+      </div>`;
+    }
     const lo = p.stop, hi = p.next_tp || Math.max(p.multiple * 1.2, 2);
     const posPct = Math.min(100, Math.max(0, ((p.multiple - lo) / (hi - lo)) * 100));
     const entryPct = Math.min(100, Math.max(0, ((1 - lo) / (hi - lo)) * 100));
@@ -517,6 +534,15 @@ function renderWatch(s) {
     : `<div class="empty"><strong>Waiting for new coins</strong>New coins usually show up every few minutes. Survivors are tracked for up to 24 hours.</div>`;
   $("droppedNote").textContent = s.dead_dropped_today ? `${s.dead_dropped_today} dead or drained coin${s.dead_dropped_today === 1 ? "" : "s"} dropped today without waiting.` : "";
 
+  const fw = s.short_watch || [];
+  $("futStatus").textContent = fw.length ? `${fw.filter((f) => f.ok).length} of ${fw.length} ready to short` : "";
+  $("futures").innerHTML = fw.length ? fw.map((f) => `
+    <div class="row"><span class="t">${esc(f.coin)}${f.open ? ' <span class="tag ok">Shorted</span>' : f.ok ? ' <span class="tag ok">Ready</span>' : ""}</span>
+      <span class="r num ${f.change_24h < 0 ? "down" : "up"}">${f.change_24h >= 0 ? "+" : "−"}${Math.abs(f.change_24h).toFixed(1)}% today</span>
+      <span class="s num">Shorts ${f.funding_apr >= 0 ? "earn" : "pay"} ${Math.abs(f.funding_apr).toFixed(1)}% a year in funding. Volume $${(f.volume / 1e6).toFixed(1)}M</span>
+      ${!f.ok && !f.open && f.reasons.length ? `<ul class="reasons">${f.reasons.map((r) => `<li>${esc(r)}</li>`).join("")}</ul>` : ""}</div>`).join("")
+    : `<div class="empty">${esc(s.short_status || "The short strategy is switched off or still loading.")}</div>`;
+
   $("rejections").innerHTML = s.rejections.length ? s.rejections.map((r) => `
     <div class="row"><span class="t">${dexLink(r.mint, r.symbol !== "?" ? r.symbol : short(r.mint))}</span><span class="r s" style="grid-column:auto">${ago(r.ts)}</span>
       <ul class="reasons">${r.reasons.map((x) => `<li>${esc(x)}</li>`).join("")}</ul></div>`).join("")
@@ -532,9 +558,9 @@ function bars(obj) {
 
 function renderHistory(s) {
   $("trades").innerHTML = s.trades.length ? s.trades.map((t) => `
-    <div class="row"><span class="t"><span class="tag ${t.side}">${t.side === "buy" ? "Bought" : "Sold"}</span>${dexLink(t.mint, t.symbol)}<span class="stag">${esc(nameOf(t.strategy))}</span></span>
-      <span class="r num ${t.side === "sell" ? (t.pnl >= 0 ? "up" : "down") : ""}">${t.side === "sell" ? signed(t.pnl) + " SOL" : sol(t.sol) + " SOL"}</span>
-      <span class="s">${ago(t.ts)}${t.side === "sell" ? ", " + esc(t.reason) : ""}</span></div>`).join("")
+    <div class="row"><span class="t"><span class="tag ${t.side === "short" ? "buy" : t.side === "cover" ? "sell" : t.side}">${({ buy: "Bought", sell: "Sold", short: "Shorted", cover: "Covered" })[t.side] || t.side}</span>${t.mint.startsWith("PERP:") ? esc(t.symbol) : dexLink(t.mint, t.symbol)}<span class="stag">${esc(nameOf(t.strategy))}</span></span>
+      <span class="r num ${t.side === "sell" || t.side === "cover" ? (t.pnl >= 0 ? "up" : "down") : ""}">${t.side === "sell" || t.side === "cover" ? signed(t.pnl) + " SOL" : sol(t.sol) + " SOL"}</span>
+      <span class="s">${ago(t.ts)}${t.side === "sell" || t.side === "cover" ? ", " + esc(t.reason) : ""}</span></div>`).join("")
     : `<div class="empty"><strong>No trades yet</strong>Bought and sold coins appear here.</div>`;
   $("exitReasons").innerHTML = bars(s.stats.exit_reasons) || `<div class="empty">Shows up after the first sale.</div>`;
   const rej = {}; s.stats.rejections.forEach((r) => (rej[r.reasons.split("; ")[0]] = (rej[r.reasons.split("; ")[0]] || 0) + r.count));
@@ -577,10 +603,11 @@ $("pauseBtn").addEventListener("click", async () => {
 });
 document.addEventListener("click", async (e) => {
   const b = e.target.closest("[data-sell]"); if (!b) return;
-  if (!confirm(`Sell all of ${b.dataset.sym} now?`)) return;
-  b.disabled = true; b.textContent = "Selling…";
+  const isShort = b.dataset.sell.startsWith("PERP:");
+  if (!confirm(isShort ? `Close the ${b.dataset.sym} now?` : `Sell all of ${b.dataset.sym} now?`)) return;
+  b.disabled = true; b.textContent = isShort ? "Covering…" : "Selling…";
   try { const r = await api("/api/sell", { mint: b.dataset.sell, strategy: b.dataset.strategy }); toast(r.message); }
-  catch (err) { toast(err.message); b.disabled = false; b.textContent = "Sell now"; }
+  catch (err) { toast(err.message); b.disabled = false; b.textContent = isShort ? "Cover now" : "Sell now"; }
   poll();
 });
 

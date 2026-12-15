@@ -390,7 +390,7 @@ def test_app_api(monkeypatch, tmp_path):
         status, state = await get_json(base + "/api/state")
         g = next(x for x in state["strategies"] if x["id"] == "graduate")
         assert status == 200 and g["balance_sol"] == s.starting_balance_sol and state["positions"] == []
-        assert len(state["strategies"]) == 4
+        assert len(state["strategies"]) == 5
 
         # pause / resume
         assert (await post_json(base + "/api/pause", {}))[0] == 200 and b.paused
@@ -628,7 +628,7 @@ def test_strategy_toggles_via_settings(tmp_path):
     ok, _ = app.apply_settings({"STRATEGY_GRADUATE": "0"})
     assert ok and not b.runners["graduate"].enabled
     assert "STRATEGY_GRADUATE=0" in (tmp_path / ".env").read_text()
-    ok, msg = app.apply_settings({k: "0" for k in ("STRATEGY_GRADUATE", "STRATEGY_SURVIVOR", "STRATEGY_SURVIVOR_DAY", "STRATEGY_RUNNER")})
+    ok, msg = app.apply_settings({k: "0" for k in ("STRATEGY_GRADUATE", "STRATEGY_SURVIVOR", "STRATEGY_SURVIVOR_DAY", "STRATEGY_RUNNER", "STRATEGY_SHORT_MEMES")})
     assert not ok and "at least one" in msg
     fields = app.settings_payload()
     assert fields[0]["type"] == "bool" and fields[0]["value"] is False
@@ -772,3 +772,107 @@ def test_update_that_crashes_on_start_is_refused(tmp_path):
     with pytest.raises(ValueError, match="does not start"):
         install_from_zip(_zip_of(files), str(tmp_path))
     assert (tmp_path / "bot.py").read_text() == "OLD = True\n"
+
+
+
+# ---------- shorting meme coin futures ----------
+def _ctx(px=1.0, prev=1.1, vol=5e6, funding=0.0000125):
+    return {"markPx": str(px), "prevDayPx": str(prev), "dayNtlVlm": str(vol), "funding": str(funding)}
+
+
+def test_short_entry_rules():
+    from shorts import ShortRules, entry_check
+    r = ShortRules()
+    assert entry_check(_ctx(), 1.05, r)[0]                                   # down 9%, below 3-day average
+    assert "24h change" in entry_check(_ctx(prev=1.0), 1.05, r)[1][0]        # not falling
+    assert "volume" in entry_check(_ctx(vol=5e5), 1.05, r)[1][0]             # thin market
+    assert "paying funding" in entry_check(_ctx(funding=-0.0001), 1.05, r)[1][0]
+    assert "3-day average" in entry_check(_ctx(), 1.0, r)[1][0]             # not below the average
+    assert "history" in entry_check(_ctx(), None, r)[1][0]
+
+
+def test_short_accounting():
+    from shorts import ShortBook, ShortRules, exit_reason
+    r = ShortRules(slippage_pct=0, taker_fee_pct=0)
+    b = ShortBook(10.0, r)
+    b.sol_usd = 100.0
+    s = b.open("WIF", 2.0, now=0)
+    assert abs(b.balance_sol - 9.5) < 1e-9 and abs(s.notional_usd - 50) < 1e-9   # 5% of 10 SOL, 1x
+    b.accrue_funding(s, 0.0001, now=10 * 3600)                                   # 10h of 0.01%/h
+    assert abs(s.funding_usd - 0.05) < 1e-9
+    returned, pnl = b.close(s, 1.6)                                              # price fell 20%
+    assert abs(pnl - (10.0 + 0.05) / 100) < 1e-9 and "WIF" not in b.positions
+    # a loss when price rises, and the stop / take-profit / time rules
+    s2 = b.open("DOGE", 1.0, now=0)
+    assert exit_reason(s2, 1.16, 10, r).startswith("stop-loss")
+    assert exit_reason(s2, 0.79, 10, r).startswith("take-profit")
+    assert exit_reason(s2, 1.0, 73 * 3600, r).startswith("time limit")
+    assert exit_reason(s2, 1.05, 10, r) is None
+    _ret, pnl2 = b.close(s2, 1.15)
+    assert pnl2 < 0 and abs(pnl2 - (-0.15 * s2.notional_usd / 100)) < 1e-9
+
+
+def test_short_loss_never_below_zero():
+    from shorts import ShortBook, ShortRules
+    b = ShortBook(10.0, ShortRules(slippage_pct=0, taker_fee_pct=0))
+    b.sol_usd = 100.0
+    s = b.open("PEPE", 1.0, now=0)
+    returned, pnl = b.close(s, 5.0)            # a 5x squeeze straight through the stop
+    assert returned == 0 and abs(pnl + s.collateral_sol) < 1e-9
+
+
+def test_short_strategy_cycle(monkeypatch, tmp_path):
+    import bot as botmod
+
+    prices = {"WIF": 1.0}
+
+    class FakeHL:
+        def __init__(self):
+            pass
+
+        async def markets(self):
+            return {"SOL": _ctx(px=100, prev=100), "WIF": _ctx(px=prices["WIF"], prev=1.1),
+                    "DOGE": _ctx(px=0.2, prev=0.19), "THIN": _ctx(vol=1)}
+
+        async def avg_3d(self, coin):
+            return 1.08
+
+    s = S(db_path=str(tmp_path / "sh.db"))
+    b = botmod.Bot(s)
+    r = b.runners["short_memes"]
+    r.data = FakeHL()
+    asyncio.run(r.cycle(b))
+    assert set(r.broker.positions) == {"WIF"}                    # DOGE is rising, THIN is not a meme coin
+    snap = b.snapshot()
+    pos = [p for p in snap["positions"] if p["side"] == "short"]
+    assert pos and pos[0]["symbol"] == "WIF short" and snap["short_watch"]
+    # price drops 25%: take profit
+    prices["WIF"] = 0.75
+    asyncio.run(r.cycle(b))
+    assert not r.broker.positions
+    rows = b.store.db.execute("SELECT side, strategy, pnl_sol FROM trades ORDER BY rowid").fetchall()
+    assert rows[0][:2] == ("short", "short_memes") and rows[1][0] == "cover" and rows[1][2] > 0
+    st = {x["id"]: x for x in b.snapshot()["strategies"]}["short_memes"]
+    assert st["stats"]["closed"] == 1 and st["stats"]["wins"] == 1
+    # cooldown: no new short on WIF straight away, and state survives a restart
+    prices["WIF"] = 0.7
+    asyncio.run(r.cycle(b))
+    assert not r.broker.positions
+    b2 = botmod.Bot(s)
+    assert abs(b2.runners["short_memes"].broker.balance_sol - r.broker.balance_sol) < 1e-9
+
+
+def test_cover_short_from_the_app(tmp_path):
+    import bot as botmod
+
+    class FakeHL:
+        async def markets(self):
+            return {"WIF": {"markPx": "0.9"}}
+
+    b = botmod.Bot(S(db_path=str(tmp_path / "c.db")))
+    r = b.runners["short_memes"]
+    r.data = FakeHL()
+    r.broker.sol_usd = 100
+    r.broker.open("WIF", 1.0, now=time.time())
+    ok, msg = asyncio.run(b.close_position("PERP:WIF", "short_memes"))
+    assert ok and "Covered" in msg and not r.broker.positions

@@ -29,6 +29,7 @@ from paper import PaperBroker
 from server import App
 from sources import FEED, DexScreener, RugCheck, graduations
 from storage import Store
+from shorts import ShortRunner
 from strategies import BY_ID, STRATEGIES, StrategySpec
 from updater import Updater
 
@@ -123,7 +124,7 @@ class Bot:
         self.dex = DexScreener()
         self.rug = RugCheck()
         self.notify = Notifier(s.telegram_bot_token, s.telegram_chat_id)
-        self.runners: dict[str, Runner] = {spec.id: Runner(spec, s) for spec in STRATEGIES}
+        self.runners: dict = {spec.id: self._make_runner(spec, s) for spec in STRATEGIES}
         self.store = Store(s.db_path)
         self.state_path = state_path or os.path.splitext(s.db_path)[0] + "_state.json"
         self.watchlist: dict[str, Watched] = {}
@@ -138,6 +139,16 @@ class Bot:
         self.updater.on_before_restart = self.save_state
         self.load_state()
 
+    @staticmethod
+    def _make_runner(spec: StrategySpec, s: Settings):
+        return ShortRunner(spec, s) if spec.kind == "perp_short" else Runner(spec, s)
+
+    def spot_runners(self) -> list:
+        return [r for r in self.runners.values() if r.spec.kind == "spot"]
+
+    def short_runners(self) -> list:
+        return [r for r in self.runners.values() if r.spec.kind == "perp_short"]
+
     # The original single-account API, kept for tools and tests: the "Fresh graduates" account.
     @property
     def broker(self) -> PaperBroker:
@@ -148,7 +159,8 @@ class Bot:
         return set().union(*(r.traded for r in self.runners.values()))
 
     def active_runners(self) -> list[Runner]:
-        return [r for r in self.runners.values() if r.enabled]
+        """Enabled strategies that trade Pump.fun graduates."""
+        return [r for r in self.spot_runners() if r.enabled]
 
     # ---------- saved state (survives restarts) ----------
     def save_state(self):
@@ -203,7 +215,7 @@ class Bot:
 
     def reset_account(self):
         for sid, spec in BY_ID.items():
-            self.runners[sid] = Runner(spec, self.s)
+            self.runners[sid] = self._make_runner(spec, self.s)
         self.watchlist.clear()
         self.rejections.clear()
         self.last_prices.clear()
@@ -360,12 +372,12 @@ class Bot:
             await self.manage_once()
 
     async def manage_once(self):
-        held = sorted({mint for r in self.runners.values() for mint in r.broker.positions})
+        held = sorted({mint for r in self.spot_runners() for mint in r.broker.positions})
         if not held:
             return
         pairs_by_mint = await self.dex.pairs(held)
         now = time.time()
-        for r in self.runners.values():
+        for r in self.spot_runners():
             rs = r.settings()
             for mint, pos in list(r.broker.positions.items()):
                 pair = strategy.pick_sol_pair(pairs_by_mint.get(mint, []))
@@ -381,6 +393,19 @@ class Bot:
                         break
 
     async def close_position(self, mint: str, strategy_id: str | None = None) -> tuple[bool, str]:
+        if mint.startswith("PERP:"):
+            coin = mint[len("PERP:"):]
+            for r in self.short_runners():
+                s = r.broker.positions.get(coin)
+                if s:
+                    try:
+                        px = float((await r.data.markets())[coin]["markPx"])
+                    except Exception:
+                        return False, "No price right now. Try again in a few seconds."
+                    await self.close_short(r, s, px, "covered by you")
+                    r.cooldown[coin] = time.time()
+                    return True, f"Covered {s.symbol}"
+            return False, "That trade is already closed."
         runner = None
         for r in self.runners.values():
             if mint in r.broker.positions and (strategy_id in (None, "", r.spec.id)):
@@ -396,6 +421,33 @@ class Bot:
         m = strategy.pair_metrics(pair)
         await self._sell(runner, pos, 1.0, m, "sold by you")
         return True, f"Sold {pos.symbol}"
+
+    # ---------- 3b. meme coin futures shorts ----------
+    async def shorts_loop(self):
+        await asyncio.sleep(5)
+        while True:
+            for r in self.short_runners():
+                if r.enabled:
+                    await r.cycle(self)
+            await asyncio.sleep(60)
+
+    async def open_short(self, r, coin: str, px: float):
+        s = r.broker.open(coin, px, time.time())
+        r.traded.add(s.mint)
+        self.store.log_trade(s.mint, s.symbol, "short", s.notional_usd / s.entry_px, s.entry_px, s.collateral_sol,
+                             0.0, f"24h down, funding paid to shorts; notional ${s.notional_usd:,.0f}",
+                             strategy=r.spec.id)
+        self.save_state()
+        log.info("Paper short %s at %s ($%.0f)", coin, px, s.notional_usd)
+        await self.notify.send(f"PAPER SHORT {coin} ({r.spec.name})\n{s.collateral_sol:.3f} SOL at ${px:g}")
+
+    async def close_short(self, r, s, px: float, reason: str):
+        returned, pnl = r.broker.close(s, px)
+        self.store.log_trade(s.mint, s.symbol, "cover", s.notional_usd / s.entry_px, px, returned, pnl, reason,
+                             strategy=r.spec.id)
+        self.save_state()
+        log.info("Paper cover %s: %s, P&L %+.3f SOL", s.coin, reason, pnl)
+        await self.notify.send(f"PAPER COVER {s.coin} ({r.spec.name})\n{reason}\nP&L {pnl:+.3f} SOL")
 
     # ---------- 4. status ----------
     def equity(self, r: Runner | None = None) -> float:
@@ -416,17 +468,34 @@ class Bot:
     async def status(self):
         while True:
             await asyncio.sleep(600)
-            lines = [f"{r.spec.name}: {self.equity(r):.3f} SOL" for r in self.active_runners()]
+            lines = [f"{r.spec.name}: {self.equity(r):.3f} SOL" for r in self.runners.values() if r.enabled]
             await self.notify.send("Status\n" + "\n".join(lines))
 
     def snapshot(self) -> dict:
         """Everything the app shows, in one JSON-friendly dict."""
         now = time.time()
         strategies_out, positions = [], []
+        short_watch, short_status = [], ""
         for r in self.runners.values():
             rs = r.settings()
             b = r.broker
-            for p in b.positions.values():
+            if r.spec.kind == "perp_short":
+                for sh in b.positions.values():
+                    px = b.prices.get(sh.coin, sh.last_px or sh.entry_px)
+                    sol_usd = b.sol_usd or sh.sol_usd_entry
+                    positions.append({
+                        "strategy": r.spec.id, "strategy_name": r.spec.name, "side": "short",
+                        "mint": sh.mint, "symbol": sh.symbol, "opened_at": sh.opened_at,
+                        "multiple": px / sh.entry_px if sh.entry_px else 1,
+                        "cost_sol": sh.collateral_sol, "pnl_sol": sh.pnl_usd(px) / sol_usd,
+                        "funding_sol": sh.funding_usd / sol_usd,
+                        "stop": 1 + r.rules.stop_loss_pct / 100, "next_tp": 1 - r.rules.take_profit_pct / 100,
+                    })
+                short_watch, short_status = r.watch, r.status
+                max_pos = r.rules.max_open
+            else:
+                max_pos = rs.max_open_positions
+            for p in (b.positions.values() if r.spec.kind == "spot" else []):
                 price = self.last_prices.get(p.mint, p.entry_price)
                 value = p.tokens * price
                 positions.append({
@@ -445,7 +514,7 @@ class Bot:
                 "id": r.spec.id, "name": r.spec.name, "summary": r.spec.summary, "evidence": r.spec.evidence,
                 "enabled": r.enabled, "balance_sol": b.balance_sol, "equity_sol": eq,
                 "start_sol": self.s.starting_balance_sol, "day_realized": b.day_realized,
-                "open": len(b.positions), "max_positions": rs.max_open_positions,
+                "open": len(b.positions), "max_positions": max_pos, "kind": r.spec.kind,
                 "can_open": can, "blocked_reason": why,
                 "equity_history": list(r.equity_history) + [(round(now), round(eq, 6))],
                 "stats": report.summarize(self.s.db_path, r.spec.id),
@@ -469,16 +538,18 @@ class Bot:
             "stats": report.summarize(self.s.db_path),
             "log": list(LOG_BUFFER.lines)[-60:],
             "update": self.updater.info(),
+            "short_watch": short_watch,
+            "short_status": short_status,
         }
 
     async def run(self, port: int = 8080):
         app = App(self, port=port)
         await app.start()
-        names = ", ".join(r.spec.name for r in self.active_runners())
+        names = ", ".join(r.spec.name for r in self.runners.values() if r.enabled)
         await self.notify.send(f"Bot version {self.updater.local} started in PAPER mode. Testing: {names}")
         try:
             await asyncio.gather(self.listen(), self.scan(), self.manage(), self.status(), self.track_equity(),
-                                 self.updater.loop())
+                                 self.shorts_loop(), self.updater.loop())
         finally:
             self.save_state()  # also save when you stop the bot with Ctrl+C
             log.info("Saved %d coin(s) on the watchlist", len(self.watchlist))

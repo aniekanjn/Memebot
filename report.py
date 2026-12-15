@@ -42,7 +42,7 @@ def summarize(path: str = "memebot.db", strategy: str | None = None) -> dict:
     for mint, symbol, side, _sol, pnl, reason, strat in rows:
         t = per[f"{strat}:{mint}"]
         t["symbol"] = symbol
-        if side == "sell":
+        if side in ("sell", "cover"):
             t["pnl"] += pnl
             t["exits"].append(reason)
     closed = [t for t in per.values() if t["exits"]]
