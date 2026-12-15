@@ -390,7 +390,7 @@ def test_app_api(monkeypatch, tmp_path):
         status, state = await get_json(base + "/api/state")
         g = next(x for x in state["strategies"] if x["id"] == "graduate")
         assert status == 200 and g["balance_sol"] == s.starting_balance_sol and state["positions"] == []
-        assert len(state["strategies"]) == 8
+        assert len(state["strategies"]) == 10
 
         # pause / resume
         assert (await post_json(base + "/api/pause", {}))[0] == 200 and b.paused
@@ -628,7 +628,7 @@ def test_strategy_toggles_via_settings(tmp_path):
     ok, _ = app.apply_settings({"STRATEGY_GRADUATE": "0"})
     assert ok and not b.runners["graduate"].enabled
     assert "STRATEGY_GRADUATE=0" in (tmp_path / ".env").read_text()
-    ok, msg = app.apply_settings({k: "0" for k in ("STRATEGY_GRADUATE", "STRATEGY_SURVIVOR", "STRATEGY_SURVIVOR_DAY", "STRATEGY_RUNNER", "STRATEGY_SHORT_MEMES", "STRATEGY_LAUNCH", "STRATEGY_LAUNCH_SURVIVOR", "STRATEGY_LAUNCH_LEARNED")})
+    ok, msg = app.apply_settings({k: "0" for k in ("STRATEGY_GRADUATE", "STRATEGY_SURVIVOR", "STRATEGY_SURVIVOR_DAY", "STRATEGY_RUNNER", "STRATEGY_SHORT_MEMES", "STRATEGY_LAUNCH", "STRATEGY_LAUNCH_SURVIVOR", "STRATEGY_LAUNCH_LEARNED", "STRATEGY_LAUNCH_RUNNER", "STRATEGY_LAUNCH_MOMENTUM")})
     assert not ok and "at least one" in msg
     fields = app.settings_payload()
     assert fields[0]["type"] == "bool" and fields[0]["value"] is False
@@ -1027,10 +1027,15 @@ def test_simulate_entries_and_exits():
             (32, 1.7, False, 34), (60, 1.0, False, 30.2), (62, 1.4, False, 33), (130, 1.0, False, 30)]
     sim = insights.simulate(path, dev_sol=1.0, launch_px=1.0)
     r, f = sim["results"], sim["feats"]
-    e0 = 1.03
-    assert abs(r["0|1.3|0.7|120"] - (1.45 * 0.97 / e0 - 1)) < 1e-12        # instant buy hits +30%
-    e30 = 1.2 * 1.03
-    assert abs(r["30|1.3|0.7|120"] - (1.7 * 0.97 / e30 - 1)) < 1e-12       # buy at 30 s, +30% reached at 1.7
+    c = insights.COST_PER_SIDE
+    e0 = 1.0 * (1 + c)
+    k = insights.exit_key
+    assert abs(r[k(0, 1.3, 0.7, None, 120)] - (1.45 * (1 - c) / e0 - 1)) < 1e-12        # instant buy hits +30%
+    e30 = 1.2 * (1 + c)
+    assert abs(r[k(30, 1.3, 0.7, None, 120)] - (1.7 * (1 - c) / e30 - 1)) < 1e-12       # buy at 30 s, +30% at 1.7
+    # no take-profit, trailing 25%: rides 1.0 -> 1.45 (trail on), 1.2 is 17% off the peak (holds),
+    # 1.7 new peak, 1.0 is 41% off the peak -> out at 1.0
+    assert abs(r[k(0, None, 0.7, 0.25, 600)] - (1.0 * (1 - c) / e0 - 1)) < 1e-12
     assert abs(f["30"]["inflow"] - 3.2) < 1e-12 and not f["30"]["dumped"]
     assert abs(f["60"]["inflow"] - 0.2) < 1e-12 and f["60"]["dumped"]       # 3.8 SOL pulled out from the peak
     assert len([k for k in r if k.startswith("0|")]) == len(insights.EXIT_GRID)
@@ -1042,7 +1047,8 @@ def _rows(n, edge):
     rows = []
     for i in range(n):
         serial = i % 2 == 0
-        feats = {str(d): {"above": 5.0, "inflow": 1.5, "dumped": False} for d in insights.DELAYS}
+        feats = {"_v": insights.FORMAT, **{str(d): {"above": 5.0, "inflow": 1.5, "dumped": False, "real": 5.0, "flow": 0.1}
+                                            for d in insights.DELAYS}}
         res = {}
         for d in insights.DELAYS:
             for k in insights.EXIT_GRID:
@@ -1110,7 +1116,7 @@ def test_first_minute_survivor_strategy(monkeypatch, tmp_path):
     monkeypatch.setattr(launchmod, "read_curves", fake_read)
     b = botmod.Bot(S(db_path=str(tmp_path / "sv.db")))
     b.sol_usd = 100.0
-    b.s.strategy_enabled = {"launch": False, "launch_learned": False}
+    b.s.strategy_enabled = {"launch": False, "launch_learned": False, "launch_runner": False, "launch_momentum": False}
     r, d = b.runners["launch_survivor"], b.launch_desk
 
     def launch(mint, dev=1.0, creator=None):
@@ -1175,3 +1181,74 @@ def test_shadow_launches_are_recorded(monkeypatch, tmp_path):
     row = b.store.db.execute("SELECT dev_sol, above_pct, results, feats, creator_n FROM launch_shadow").fetchone()
     assert row and row[0] == 0.4 and abs(row[1] - 0.0) < 1e-6 and row[3] and row[4] == 1
     assert b.launch_desk.shadowed == 1 and not any(r.broker.positions for r in b.launch_runners())
+
+
+def test_launch_momentum_buys_mid_curve_on_buying_pressure(monkeypatch, tmp_path):
+    import bot as botmod
+    import launch as launchmod
+    curves = {}
+
+    async def fake_read(keys):
+        return {k: dict(curves[k]) for k in keys if k in curves}
+
+    monkeypatch.setattr(launchmod, "read_curves", fake_read)
+    b = botmod.Bot(S(db_path=str(tmp_path / "mo.db")))
+    b.sol_usd = 100.0
+    b.s.strategy_enabled = {k: k == "launch_momentum" for k in ("launch", "launch_survivor", "launch_learned",
+                                                                 "launch_runner", "launch_momentum")}
+    r, d = b.runners["launch_momentum"], b.launch_desk
+    b.on_new_token(_launch_ev("MO", dev=0.5))
+    assert ("launch_momentum", "MO") not in d.pending                 # doesn't buy at launch
+    curves["CURVE_MO"] = {"price_sol": 3e-8, "v_sol": 40.0, "real_sol": 10, "complete": False, "mcap_sol": 30}
+
+    def tick(v):
+        curves["CURVE_MO"].update(v_sol=v, price_sol=3e-8 * (v / 30) ** 2)
+        asyncio.run(d.cycle(b, b.launch_runners()))
+
+    tick(40.0)
+    d.shadow["MO"]["t0"] -= 90                                          # coin is now 90 s old
+    tick(40.1)
+    assert not d.pending                                                 # only 10 SOL in the curve: too early
+    tick(52.0)                                                           # 22 SOL in the curve, strong buying
+    assert ("launch_momentum", "MO") in d.pending
+    tick(52.5)                                                           # bought at the next price read
+    assert "MO" in r.broker.positions and "of buying" in d.recent[0]["result"]
+
+
+def test_let_winners_run_trails_instead_of_taking_profit():
+    from strategy import Position, exit_actions
+    from strategies import BY_ID
+    from dataclasses import replace
+    s = replace(S(), **BY_ID["launch_runner"].overrides)
+    pos = Position(mint="R", symbol="R", entry_price=1.0, tokens=100, cost_sol=0.05, opened_at=0,
+                   entry_liquidity_usd=0)
+    assert exit_actions(pos, 1.5, 0, 10, s) == []                       # +50%: no take-profit, keep riding
+    assert exit_actions(pos, 3.0, 0, 20, s) == []                       # +200%: still riding
+    out = exit_actions(pos, 2.2, 0, 30, s)                               # 27% off the 3.0 peak
+    assert out and out[0][0] == 1.0 and "trailing" in out[0][1]
+    pos2 = Position(mint="Q", symbol="Q", entry_price=1.0, tokens=100, cost_sol=0.05, opened_at=0,
+                    entry_liquidity_usd=0)
+    assert exit_actions(pos2, 1.1, 0, 10, s) == []
+    assert exit_actions(pos2, 0.85, 0, 20, s) == []                      # trail not on yet (never up 20%)
+    assert "stop-loss" in exit_actions(pos2, 0.79, 0, 30, s)[0][1]
+
+
+def test_rule_with_trailing_stop_becomes_settings():
+    import insights
+    o = insights.rule_overrides({"delay": 60, "dev_min": 0.3, "dev_max": 2.0, "creator_max": 1, "inflow_min": None,
+                                 "no_dump": True, "curve": (19.0, 80.0), "flow_min": 0.25,
+                                 "tp": None, "sl": 0.85, "trail": 0.25, "hold": 600})
+    assert o["take_profits"] == [] and o["trailing_stop_pct"] == 25 and o["trail_activate_mult"] == 1.2
+    assert o["launch_min_real_sol"] == 19.0 and o["launch_min_recent_flow"] == 0.25 and o["time_stop_min"] == 10
+
+
+def test_old_shadow_rows_are_ignored_and_pruned(tmp_path):
+    import insights
+    from storage import Store
+    st = Store(str(tmp_path / "p.db"))
+    st.log_shadow({"ts": 1, "mint": "m", "symbol": "s", "dev_sol": 1, "delay_s": 1, "above_pct": 0, "v_sol": 30,
+                   "hour": 1, "results": {"0|1.3|0.7|300": 0.1}, "feats": {"0": {"above": 0}}})
+    assert insights.load_rows(str(tmp_path / "p.db")) == []             # recorded before this version
+    rows = _rows(3, True)
+    _log_rows(st, rows)
+    assert len(insights.load_rows(str(tmp_path / "p.db"))) == 3

@@ -91,7 +91,7 @@ STRATEGIES: list[StrategySpec] = [
             "position_size_pct": 1.0, "max_open_positions": 10,
             "stop_loss_pct": 30, "take_profits": [(1.3, 1.0)],
             "time_stop_min": 5, "time_stop_min_gain_pct": 100000,   # always out after 5 minutes
-            "rug_liquidity_drop_pct": 60, "sim_fee_pct": 3.0,         # Pump.fun fee + slippage + tip
+            "rug_liquidity_drop_pct": 60, "sim_fee_pct": 2.25,        # Pump.fun 1.25% fee + ~1% tip; price impact is added separately
         },
     ),
     StrategySpec(
@@ -106,16 +106,47 @@ STRATEGIES: list[StrategySpec] = [
             "position_size_pct": 1.0, "max_open_positions": 10,
             "stop_loss_pct": 30, "take_profits": [(1.3, 1.0)],
             "time_stop_min": 5, "time_stop_min_gain_pct": 100000,
-            "rug_liquidity_drop_pct": 60, "sim_fee_pct": 3.0,
+            "rug_liquidity_drop_pct": 60, "sim_fee_pct": 2.25,
+        },
+    ),
+    StrategySpec(
+        id="launch_runner",
+        name="Survivors, let winners run",
+        summary="Same first-minute checks as the survivors strategy, but no fixed take-profit: once a coin is up 20% a trailing stop follows it 25% below its peak. Stop-loss −20%, out after 10 minutes.",
+        evidence="Meme coin returns are heavy-tailed: a few big runners pay for many small losses, and a fixed +30% exit cuts them off. A one-day study of 45,000 Pump.fun launches found early buyers who rode the run did best. Not yet proven to profit.",
+        kind="launch",
+        overrides={
+            "launch_delay_sec": 60, "launch_min_dev_sol": 0.3, "launch_max_dev_sol": 2.0,
+            "launch_max_creator_launches": 1, "launch_min_inflow_sol": 1.0, "launch_require_no_dump": True,
+            "position_size_pct": 1.0, "max_open_positions": 10,
+            "stop_loss_pct": 20, "take_profits": [],
+            "trailing_stop_pct": 25, "trail_activate_mult": 1.2,
+            "time_stop_min": 10, "time_stop_min_gain_pct": 100000,
+            "rug_liquidity_drop_pct": 60, "sim_fee_pct": 2.25,
+        },
+    ),
+    StrategySpec(
+        id="launch_momentum",
+        name="Launch momentum (mid-curve)",
+        summary="Doesn't buy at launch. Watches coins 1–5 minutes old and buys when 19–80 SOL is in the curve and 0.25+ SOL of net buying came in over the last 10 seconds. Quick exits: +8% profit, −18% stop, out after 6 minutes.",
+        evidence="The only setting that made money in a published replay of Pump.fun trading (\"momentum-lite\": buy mid-curve on strong recent buying, small take-profit). A single replay, so not proven.",
+        kind="launch",
+        overrides={
+            "launch_mode": "momentum", "momentum_min_age_sec": 60, "momentum_max_age_sec": 300,
+            "launch_min_real_sol": 19.0, "launch_max_real_sol": 80.0, "launch_min_recent_flow": 0.25,
+            "position_size_pct": 1.0, "max_open_positions": 10,
+            "stop_loss_pct": 18, "take_profits": [(1.08, 1.0)], "trailing_stop_pct": 22,
+            "time_stop_min": 6, "time_stop_min_gain_pct": 100000,
+            "rug_liquidity_drop_pct": 60, "sim_fee_pct": 2.25,
         },
     ),
     StrategySpec(
         id="launch_learned",
         name="Launch sniper, learned",
-        summary="Uses the launch rule that made money on newer launches it was not chosen on. Sits idle until such a rule exists. Re-checked every 10 minutes.",
+        summary="Uses the launch rule that made money on newer launches it was not chosen on. Sits idle until such a rule exists. Re-checked every 20 minutes.",
         evidence="Learned from this bot's own shadow tests of every launch. Can still stop working: re-checked constantly.",
         kind="launch",
-        overrides={"position_size_pct": 1.0, "max_open_positions": 10, "rug_liquidity_drop_pct": 60, "sim_fee_pct": 3.0},
+        overrides={"position_size_pct": 1.0, "max_open_positions": 10, "rug_liquidity_drop_pct": 60, "sim_fee_pct": 2.25},
     ),
 ]
 

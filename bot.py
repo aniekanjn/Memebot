@@ -488,7 +488,7 @@ class Bot:
                 await asyncio.to_thread(self.refresh_rule)
             except Exception as e:
                 log.warning("Rule finder error: %s", e)
-            await asyncio.sleep(600)
+            await asyncio.sleep(1200)
 
     # ---------- 3b. meme coin futures shorts ----------
     async def shorts_loop(self):

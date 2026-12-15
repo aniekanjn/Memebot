@@ -579,13 +579,21 @@ function ruleTxt(b) {
   if (b.no_dump) parts.push("no dump while waiting");
   if (b.inflow_min != null) parts.push(`${b.inflow_min}+ SOL flowed in`);
   if (b.above_max != null) parts.push(`under ${b.above_max}% above launch price`);
-  return parts.join(", ") + `. Sell at +${Math.round((b.tp - 1) * 100)}% or −${Math.round((1 - b.sl) * 100)}%, or after ${b.hold >= 60 ? b.hold / 60 + " min" : b.hold + " s"}.`;
+  if (b.curve) parts.push(`${b.curve[0]}–${b.curve[1]} SOL in the curve`);
+  if (b.flow_min != null) parts.push(`${b.flow_min}+ SOL of buying in the last 10 s`);
+  const hold = b.hold >= 60 ? b.hold / 60 + " min" : b.hold + " s";
+  const exits = [];
+  if (b.tp != null) exits.push(`sell at +${Math.round((b.tp - 1) * 100)}%`);
+  if (b.trail != null) exits.push(`once up 20%, sell ${Math.round(b.trail * 100)}% below the peak`);
+  exits.push(`stop at −${Math.round((1 - b.sl) * 100)}%`, `out after ${hold}`);
+  const ex = exits.join(", ");
+  return parts.join(", ") + ". " + ex.charAt(0).toUpperCase() + ex.slice(1) + ".";
 }
 function renderInsights(s) {
   const I = s.insights || {}, L = s.launch || {};
   const live = L.shadow_live ? ` ${L.shadow_live} being recorded right now.` : "";
   if (!I.launches) {
-    $("insights").innerHTML = `<div class="empty"><strong>Learning from every launch</strong>The bot records the price of each new coin for 5 minutes, bought or not, and tests 720 rule combinations on them. Results appear after the first launches finish recording.${esc(live)}</div>`;
+    $("insights").innerHTML = `<div class="empty"><strong>Learning from every launch</strong>The bot records the price of each new coin for 10 minutes, bought or not, and tests thousands of rule combinations on them, including trailing stops and mid-curve buying. Results appear after the first launches finish recording.${esc(live)}</div>`;
     return;
   }
   const rows = [];
@@ -606,9 +614,9 @@ function renderInsights(s) {
   } else if (I.needed) {
     rows.push(`<div class="row"><span class="t">Not enough launches yet</span><span class="s num">About ${I.needed} more needed before rules can be tested fairly.</span></div>`);
   }
-  const table = (title, list) => list.some((x) => x.n) ? `<div class="row"><span class="t">${title}</span><span class="s">Result per trade with the current exits (+30%, −30%, 5 min)</span></div>` +
+  const table = (title, list, note) => list.some((x) => x.n) ? `<div class="row"><span class="t">${title}</span><span class="s">${note}</span></div>` +
     list.filter((x) => x.n).map((x) => `<div class="row"><span class="t" style="font-weight:500">${esc(x.label)}</span><span class="r num ${x.avg >= 0 ? "up" : "down"}">${pctTxt(x.avg)}</span><span class="s num">${pct(x.win)} won, ${x.n} launches</span></div>`).join("") : "";
-  $("insights").innerHTML = rows.join("") + table("Research signals", I.by_signal || []) + table("By creator's buy", I.by_dev || []);
+  $("insights").innerHTML = rows.join("") + table("Research signals", I.by_signal || [], "Result per trade, costs included. Unless a row says otherwise: sell at +30% or −30%, out after 5 min.") + table("By creator's buy", I.by_dev || [], "Result per trade with the current exits (+30%, −30%, 5 min)");
 }
 
 function renderHistory(s) {

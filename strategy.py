@@ -196,9 +196,11 @@ def exit_actions(pos: Position, price: float, liquidity_usd: float, now: float, 
     if multiple <= 1 - s.stop_loss_pct / 100:
         return [(1.0, f"stop-loss at {multiple:.2f}x")]
 
-    # 3. Trailing stop once a take-profit has been hit.
-    if pos.tp_hits > 0 and price <= pos.peak_price * (1 - s.trailing_stop_pct / 100):
-        return [(1.0, f"trailing stop ({price / pos.peak_price - 1:.0%} from peak)")]
+    # 3. Trailing stop: after a take-profit, or (if set) once the trade has risen far enough.
+    trailing_on = pos.tp_hits > 0 or (
+        s.trail_activate_mult is not None and pos.peak_price >= pos.entry_price * s.trail_activate_mult)
+    if trailing_on and price <= pos.peak_price * (1 - s.trailing_stop_pct / 100):
+        return [(1.0, f"trailing stop ({price / pos.peak_price - 1:.0%} from peak, {multiple:.2f}x)")]
 
     actions: list[tuple[float, str]] = []
     # 4. Staged take-profits (each level fires once, in order).

@@ -11,6 +11,10 @@ later, like a real bot on a phone), plus Pump.fun's fee and slippage.
 Every launch with a creator buy of 0.3 SOL or more is also shadow-tested: its price is
 recorded for 5 minutes whether or not anything buys it, so the rule finder learns from
 hundreds of launches an hour instead of a handful of trades.
+
+"Launch momentum (mid-curve)" works differently: instead of deciding at launch, it watches
+young coins (1-5 minutes old) and buys when 19-80 SOL is really in the curve and buying
+pressure is strong (0.25+ SOL net in over the last ~10 seconds, and still rising).
 """
 from __future__ import annotations
 
@@ -21,7 +25,7 @@ import struct
 import time
 from collections import deque
 
-from insights import DUMP_MIN_SOL, simulate
+from insights import DUMP_MIN_SOL, VIRTUAL_SOL_START, simulate
 from net import post_json
 
 log = logging.getLogger("launch")
@@ -33,8 +37,8 @@ TOTAL_SUPPLY = 1_000_000_000          # every Pump.fun coin has 1 billion tokens
 
 PENDING_TIMEOUT_SEC = 10              # give up on a buy if no price can be read within 10 s
 SHADOW_MIN_DEV_SOL = 0.3
-SHADOW_MAX = 80                       # launches shadow-tested at the same time
-SHADOW_SECONDS = 300
+SHADOW_MAX = 150                      # launches shadow-tested at the same time
+SHADOW_SECONDS = 600                  # 10 minutes, so long holds and trailing stops can be tested
 
 
 def decode_curve(data: bytes) -> dict | None:
@@ -110,6 +114,8 @@ class LaunchDesk:
         qualified = False
         for r in runners:
             rs = r.settings()
+            if rs.launch_mode != "launch":
+                continue            # momentum strategies pick coins later, from the shadow tests
             if dev_sol < rs.launch_min_dev_sol:
                 continue
             if rs.launch_max_dev_sol is not None and dev_sol > rs.launch_max_dev_sol:
@@ -135,7 +141,7 @@ class LaunchDesk:
                     delay = float(rs.launch_delay_sec or 0)
                     entry["result"] = f"Waiting {delay:g}s to see if the creator dumps…" if delay else "Buying…"
                     self.pending[(r.spec.id, mint)] = {**ev, "_decided": now, "_ready": now + delay, "_entry": entry,
-                                                       "_v0": None, "_peak": 0.0}
+                                                       "_v0": None, "_peak": 0.0, "_hist": []}
                     self.curve_of[mint] = curve
             self.recent.appendleft(entry)
         if qualified:
@@ -188,6 +194,8 @@ class LaunchDesk:
             if ev["_v0"] is None:
                 ev["_v0"] = c["v_sol"]
             ev["_peak"] = max(ev["_peak"], c["v_sol"])
+            ev["_hist"].append((now, c["v_sol"]))
+            ev["_hist"] = [h for h in ev["_hist"] if now - h[0] <= 12]
             if now < ev["_ready"] and not c["complete"]:
                 continue        # still waiting out the first minute
             self.pending.pop((sid, mint), None)
@@ -203,6 +211,19 @@ class LaunchDesk:
             if rs.launch_min_inflow_sol is not None and inflow < rs.launch_min_inflow_sol:
                 entry["result"] = f"Skipped: only {inflow:+.1f} SOL flowed in while waiting"
                 continue
+            real = c["v_sol"] - VIRTUAL_SOL_START
+            if not ev.get("_momentum"):
+                if rs.launch_min_real_sol is not None and real < rs.launch_min_real_sol:
+                    entry["result"] = f"Skipped: only {real:.1f} SOL in the curve (needs {rs.launch_min_real_sol:g})"
+                    continue
+                if rs.launch_max_real_sol is not None and real > rs.launch_max_real_sol:
+                    entry["result"] = f"Skipped: {real:.1f} SOL in the curve, too close to graduating"
+                    continue
+                if rs.launch_min_recent_flow is not None:
+                    flow = c["v_sol"] - ev["_hist"][0][1] if ev["_hist"] else 0.0
+                    if flow < rs.launch_min_recent_flow:
+                        entry["result"] = f"Skipped: only {flow:+.2f} SOL of buying in the last 10 s"
+                        continue
             launch_px = _launch_price(ev)
             above = (c["price_sol"] / launch_px - 1) * 100 if launch_px else 0.0
             if rs.launch_max_above_pct is not None and above > rs.launch_max_above_pct:
@@ -216,8 +237,12 @@ class LaunchDesk:
                                2 * c["v_sol"] * sol_usd, now=now)
             r.traded.add(mint)
             bot.last_prices[mint] = c["price_sol"]
-            entry["result"] = (f"Bought {now - ev['_decided']:.0f}s after launch, {above:+.0f}% above launch price"
-                               + (f", {inflow:+.1f} SOL flowed in" if rs.launch_delay_sec else ""))
+            if ev.get("_momentum"):
+                entry["result"] = (f"Bought at {now - ev['_launched']:.0f}s old with {real:.1f} SOL in the curve, "
+                                   f"{ev['_flow']:+.2f} SOL of buying in the last 10 s")
+            else:
+                entry["result"] = (f"Bought {now - ev['_decided']:.0f}s after launch, {above:+.0f}% above launch price"
+                                   + (f", {inflow:+.1f} SOL flowed in" if rs.launch_delay_sec else ""))
             bot.store.log_trade(mint, pos.symbol, "buy", pos.tokens, pos.entry_price, pos.cost_sol, 0.0,
                                 f"dev bought {float(ev.get('solAmount') or 0):.2f} SOL, {above:+.0f}% above launch",
                                 strategy=r.spec.id)
@@ -254,6 +279,37 @@ class LaunchDesk:
             sh["path"].append((now - sh["first"], c["price_sol"], c["complete"], c["v_sol"]))
             if (c["complete"] or now - sh["first"] >= SHADOW_SECONDS) and len(sh["path"]) >= 2:
                 self._finish_shadow(bot, mint, sh)
+
+        # 4. momentum strategies: look for a mid-curve setup among the coins being recorded
+        for r in runners:
+            rs = r.settings()
+            if rs.launch_mode != "momentum" or not r.enabled or bot.paused:
+                continue
+            for mint, sh in self.shadow.items():
+                if (r.spec.id, mint) in self.pending or mint in r.traded or not sh["path"]:
+                    continue
+                age = now - sh["t0"]
+                if not (rs.momentum_min_age_sec <= age <= rs.momentum_max_age_sec):
+                    continue
+                last = sh["path"][-1]
+                real = last[3] - VIRTUAL_SOL_START
+                if last[2] or not ((rs.launch_min_real_sol or 0) <= real <= (rs.launch_max_real_sol or 1e9)):
+                    continue
+                window = [pt for pt in sh["path"] if pt[0] >= last[0] - 10]
+                flow = last[3] - window[0][3] if window else 0.0
+                rising = len(sh["path"]) >= 2 and last[3] > sh["path"][-2][3]
+                if flow < (rs.launch_min_recent_flow or 0) or not rising:
+                    continue
+                can, why = r.broker.can_open()
+                if not can:
+                    break
+                entry = {"ts": now, "mint": mint, "symbol": sh["symbol"], "dev_sol": sh["dev_sol"],
+                         "strategy": r.spec.name, "result": "Buying…"}
+                self.pending[(r.spec.id, mint)] = {
+                    "mint": mint, "symbol": sh["symbol"], "solAmount": sh["dev_sol"], "_decided": now, "_ready": now,
+                    "_entry": entry, "_v0": None, "_peak": 0.0, "_hist": [], "_momentum": True,
+                    "_launched": sh["t0"], "_flow": flow, "vSolInBondingCurve": 0, "vTokensInBondingCurve": 0}
+                self.recent.appendleft(entry)
 
         # forget curves nobody needs any more
         live = {m for (_sid, m) in self.pending} | set(held) | set(self.shadow)

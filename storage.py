@@ -59,4 +59,8 @@ class Store:
              row["v_sol"], row["hour"], json.dumps(row["results"]), row.get("creator", ""),
              row.get("creator_n", 1), json.dumps(row["feats"]) if "feats" in row else None),
         )
+        self._shadow_writes = getattr(self, "_shadow_writes", 0) + 1
+        if self._shadow_writes % 200 == 1:     # keep the newest 8,000 recordings so the phone's storage stays small
+            self.db.execute("DELETE FROM launch_shadow WHERE rowid NOT IN "
+                            "(SELECT rowid FROM launch_shadow ORDER BY ts DESC LIMIT 8000)")
         self.db.commit()

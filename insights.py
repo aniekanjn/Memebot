@@ -1,18 +1,21 @@
 """Rule finder for the launch strategies.
 
 Every qualifying launch is "shadow-tested": the bot records its price and the SOL in its
-bonding curve for 5 minutes, whether it trades it or not. Each recorded launch is replayed
+bonding curve for 10 minutes, whether it trades it or not. Each recorded launch is replayed
 against many rules:
 
-  entry timing   buy at once, or wait 30 or 60 seconds (more than half of creators sell
-                 within 60 s, so waiting lets the bot see who dumped)
-  entry filters  creator buy size (at least / at most), creator's launches in the last 24 h
-                 (serial launchers), SOL still flowing in, no dump before entry, and how far
-                 above the launch price the bot would buy
-  exits          take-profit, stop-loss and maximum hold time
+  entry timing   buy at once, or wait 30, 60 or 120 seconds (more than half of creators
+                 sell within 60 s, so waiting lets the bot see who dumped)
+  entry filters  creator buy size, serial launchers, no dump while waiting, SOL still
+                 flowing in, curve progress (19-80 SOL really in the curve) and buying
+                 pressure in the last ~10 seconds
+  exits          take-profit (or none), stop-loss, trailing stop, maximum hold time.
+                 Meme coin returns are heavy-tailed: a low take-profit cuts off the rare
+                 runners that pay for the many small losses, so trailing stops are tested too.
 
 The best rule is picked on the OLDER 60% of launches and checked on the NEWER 40% it never
-saw. A rule only counts if it still makes money on those newer launches.
+saw. It only counts if the newer-launch result is above zero with 95% confidence AND at
+least 6 of the 10 best rules agree.
 """
 from __future__ import annotations
 
@@ -22,27 +25,35 @@ from itertools import product
 from math import sqrt
 from statistics import mean, pstdev
 
-COST_PER_SIDE = 0.03          # Pump.fun fee + slippage + tip
+# Pump.fun's bonding-curve fee is 1.25% per buy and per sell; about 1% more for the priority
+# tip on a small trade. Price impact and the delay before a fill are modelled separately.
+COST_PER_SIDE = 0.0225
+VIRTUAL_SOL_START = 30.0       # a Pump.fun curve starts with 30 virtual SOL
+FORMAT = 3                     # version of the recorded data this finder understands
 
-DELAYS = [0, 30, 60]
-TAKE_PROFITS = [1.2, 1.3, 1.5, 2.0]
-STOP_LOSSES = [0.8, 0.7]
-HOLDS_SEC = [60, 120, 300]
-EXIT_GRID = [(tp, sl, h) for tp in TAKE_PROFITS for sl in STOP_LOSSES for h in HOLDS_SEC]
+DELAYS = [0, 30, 60, 120]
+TAKE_PROFITS = [1.15, 1.3, 2.0, None]      # None = no take-profit: the trailing stop or time does the work
+STOP_LOSSES = [0.85, 0.7]
+TRAILS = [None, 0.25]                      # trailing stop distance from the peak, once up 20%
+TRAIL_ACTIVATE = 1.2
+HOLDS_SEC = [120, 300, 600]
+EXIT_GRID = [(tp, sl, tr, h) for tp in TAKE_PROFITS for sl in STOP_LOSSES for tr in TRAILS for h in HOLDS_SEC
+             if not (tp is None and tr is None)]   # no take-profit needs a trailing stop
 
 DEV_MINS = [0.3, 1.0]
 DEV_MAXES = [None, 2.0]
 CREATOR_MAXES = [None, 1]       # 1 = creator's first launch in the last 24 hours
-INFLOW_MINS = [None, 1.0]       # SOL added to the curve between first price and entry
 NO_DUMPS = [False, True]
-ABOVE_MAXES = [None, 25.0]
+INFLOW_MINS = [None, 1.0]       # SOL added to the curve between first price and entry
+CURVE_BANDS = [None, (19.0, 80.0)]   # SOL really in the curve at entry (mid-curve)
+FLOW_MINS = [None, 0.25]        # net SOL into the curve over the ~10 s before entry
 
-CURRENT_RULE = (0, 1.3, 0.7, 300)   # what the Launch sniper uses now: delay, tp, sl, hold
+CURRENT_RULE = (0, 1.3, 0.7, None, 300)   # Launch sniper now: delay, tp, sl, trail, hold
 DUMP_MIN_SOL = 0.5
 
 
-def exit_key(delay: int, tp: float, sl: float, hold: int) -> str:
-    return f"{delay}|{tp:g}|{sl:g}|{hold}"
+def exit_key(delay: int, tp, sl: float, trail, hold: int) -> str:
+    return f"{delay}|{'-' if tp is None else f'{tp:g}'}|{sl:g}|{'-' if trail is None else f'{trail:g}'}|{hold}"
 
 
 def _exits_from(path: list[tuple], start: int) -> dict[tuple, float]:
@@ -50,38 +61,48 @@ def _exits_from(path: list[tuple], start: int) -> dict[tuple, float]:
     t_in, p0 = path[start][0], path[start][1]
     entry = p0 * (1 + COST_PER_SIDE)
     out = {}
-    for tp, sl, hold in EXIT_GRID:
+    for tp, sl, trail, hold in EXIT_GRID:
         exit_px = path[-1][1]
+        peak = p0
         for pt in path[start + 1:]:
             t, p, done = pt[0], pt[1], pt[2]
+            peak = max(peak, p)
             m = p / entry
-            if m >= tp or m <= sl or t - t_in >= hold or done:
+            trailing = trail is not None and peak >= entry * TRAIL_ACTIVATE and p <= peak * (1 - trail)
+            if (tp is not None and m >= tp) or m <= sl or trailing or t - t_in >= hold or done:
                 exit_px = p
                 break
-        out[(tp, sl, hold)] = exit_px * (1 - COST_PER_SIDE) / entry - 1
+        out[(tp, sl, trail, hold)] = exit_px * (1 - COST_PER_SIDE) / entry - 1
     return out
+
+
+def _v(pt) -> float:
+    return pt[3] if len(pt) > 3 else 0.0
 
 
 def simulate(path: list[tuple], dev_sol: float, launch_px: float) -> dict:
     """path: [(seconds since first price, price_sol, graduated, v_sol)].
     Returns entry features for each delay and the net return of every exit rule."""
-    feats, results = {}, {}
+    feats, results = {"_v": FORMAT}, {}
     if len(path) < 2:
         return {"feats": feats, "results": results}
-    v0 = path[0][3] if len(path[0]) > 3 else 0.0
+    v0 = _v(path[0])
     for d in DELAYS:
         idx = next((i for i, pt in enumerate(path) if pt[0] >= d), None)
         if idx is None or idx >= len(path) - 1 or path[idx][2]:
             continue
-        p, v = path[idx][1], (path[idx][3] if len(path[idx]) > 3 else 0.0)
-        peak_v = max((pt[3] if len(pt) > 3 else 0.0) for pt in path[:idx + 1])
+        t_d, p, v = path[idx][0], path[idx][1], _v(path[idx])
+        peak_v = max(_v(pt) for pt in path[:idx + 1])
+        before = [pt for pt in path[:idx + 1] if pt[0] >= t_d - 10]
         feats[str(d)] = {
             "above": (p / launch_px - 1) * 100 if launch_px else 0.0,
             "inflow": v - v0,
             "dumped": peak_v - v >= max(DUMP_MIN_SOL, 0.5 * dev_sol) if d > 0 else False,
+            "real": v - VIRTUAL_SOL_START,
+            "flow": v - _v(before[0]) if d > 0 and before else 0.0,
         }
-        for (tp, sl, hold), r in _exits_from(path, idx).items():
-            results[exit_key(d, tp, sl, hold)] = r
+        for (tp, sl, tr, hold), r in _exits_from(path, idx).items():
+            results[exit_key(d, tp, sl, tr, hold)] = r
     return {"feats": feats, "results": results}
 
 
@@ -93,8 +114,8 @@ def load_rows(db_path: str, limit: int = 4000) -> list[dict]:
             db.close()
             return []
         rows = db.execute(
-            "SELECT ts, dev_sol, creator_n, feats, results FROM launch_shadow WHERE feats IS NOT NULL "
-            "ORDER BY ts DESC LIMIT ?", (limit,)
+            "SELECT ts, dev_sol, creator_n, feats, results FROM launch_shadow WHERE feats LIKE ? "
+            "ORDER BY ts DESC LIMIT ?", (f'%"_v": {FORMAT}%', limit)
         ).fetchall()
         db.close()
     except sqlite3.Error:
@@ -134,7 +155,9 @@ def passes(row: dict, f: dict) -> bool:
         return False
     if f["no_dump"] and ft["dumped"]:
         return False
-    if f["above_max"] is not None and ft["above"] > f["above_max"]:
+    if f["curve"] is not None and not (f["curve"][0] <= ft.get("real", 0) <= f["curve"][1]):
+        return False
+    if f["flow_min"] is not None and ft.get("flow", 0) < f["flow_min"]:
         return False
     return True
 
@@ -153,15 +176,24 @@ def find_rule(rows: list[dict], min_train: int = 40, min_test: int = 25) -> dict
                           (2, 5, "2–5 SOL"), (5, 1e9, "5+ SOL")]:
         report["by_dev"].append({"label": label, **_stats([r["results"][ck] for r in rows
                                                           if lo <= r["dev_sol"] < hi and ck in r["results"]])})
-    # what waiting a minute and the research signals do (same exits, bought 60 s in)
-    k60 = exit_key(60, 1.3, 0.7, 300)
-    k2 = exit_key(0, 1.3, 0.7, 120)
+
+    k2 = exit_key(0, 1.3, 0.7, None, 120)
+    k60 = exit_key(60, 1.3, 0.7, None, 300)
+    krun = exit_key(60, None, 0.85, 0.25, 600)
+    kmom = exit_key(60, 1.15, 0.85, None, 300)
+
+    def f60(r):
+        return r["feats"].get("60") or {}
+
     signals = [
         ("Buy at once, out after 5 min (current)", lambda r: ck in r["results"], ck),
         ("Buy at once, out after 2 min (before)", lambda r: k2 in r["results"], k2),
         ("Wait 60 s, any coin", lambda r: k60 in r["results"], k60),
-        ("Wait 60 s, creator did not dump", lambda r: k60 in r["results"] and not r["feats"]["60"]["dumped"], k60),
-        ("Wait 60 s, 1+ SOL still flowing in", lambda r: k60 in r["results"] and r["feats"]["60"]["inflow"] >= 1, k60),
+        ("Wait 60 s, creator did not dump", lambda r: k60 in r["results"] and not f60(r).get("dumped"), k60),
+        ("Wait 60 s, no dump, let winners run (−15% stop, trailing 25%)",
+         lambda r: krun in r["results"] and not f60(r).get("dumped"), krun),
+        ("Wait 60 s, mid-curve with buying pressure (+15% / −15%)",
+         lambda r: kmom in r["results"] and 19 <= f60(r).get("real", 0) <= 80 and f60(r).get("flow", 0) >= 0.25, kmom),
         ("Creator's first launch today", lambda r: ck in r["results"] and r["creator_n"] <= 1, ck),
         ("Creator launched 2+ today", lambda r: ck in r["results"] and r["creator_n"] > 1, ck),
         ("Creator buy over 2 SOL", lambda r: ck in r["results"] and r["dev_sol"] > 2, ck),
@@ -176,34 +208,35 @@ def find_rule(rows: list[dict], min_train: int = 40, min_test: int = 25) -> dict
         return report
 
     scored = []
-    for delay, dev_min, dev_max, creator_max, inflow_min, no_dump, above_max in product(
-            DELAYS, DEV_MINS, DEV_MAXES, CREATOR_MAXES, INFLOW_MINS, NO_DUMPS, ABOVE_MAXES):
-        if delay == 0 and (no_dump or inflow_min is not None):
+    for delay, dev_min, dev_max, creator_max, no_dump, inflow_min, curve, flow_min in product(
+            DELAYS, DEV_MINS, DEV_MAXES, CREATOR_MAXES, NO_DUMPS, INFLOW_MINS, CURVE_BANDS, FLOW_MINS):
+        if delay == 0 and (no_dump or inflow_min is not None or flow_min is not None):
             continue        # nothing to observe before an instant buy
         f = {"delay": delay, "dev_min": dev_min, "dev_max": dev_max, "creator_max": creator_max,
-             "inflow_min": inflow_min, "no_dump": no_dump, "above_max": above_max}
+             "no_dump": no_dump, "inflow_min": inflow_min, "curve": curve, "flow_min": flow_min}
         tr = [r for r in train if passes(r, f)]
         if len(tr) < min_train:
             continue
         te = [r for r in test if passes(r, f)]
-        for tp, sl, hold in EXIT_GRID:
-            k = exit_key(delay, tp, sl, hold)
+        for tp, sl, trail, hold in EXIT_GRID:
+            k = exit_key(delay, tp, sl, trail, hold)
             tr_s = _stats([r["results"][k] for r in tr if k in r["results"]])
             if tr_s["n"] < min_train:
                 continue
             te_s = _stats([r["results"][k] for r in te if k in r["results"]])
-            scored.append({**f, "tp": tp, "sl": sl, "hold": hold, "train": tr_s, "test": te_s})
+            scored.append({**f, "tp": tp, "sl": sl, "trail": trail, "hold": hold, "train": tr_s, "test": te_s})
     report["rules_tested"] = len(scored)
     if not scored:
         report["needed"] = min_train
         return report
-    # rank by reliability (t-score), not raw average: a rule backed by many launches beats a rule
-    # that filtered its way down to a few lucky ones
+
     def reliability(x):
         tt = x["train"]["t"]
         if tt is None:
             return -1e9
         return tt if tt != float("inf") else 1e9    # no spread at all: perfectly consistent
+    # rank by reliability (t-score), not raw average: a rule backed by many launches beats a rule
+    # that filtered its way down to a few lucky ones
     scored.sort(key=reliability, reverse=True)
     best = scored[0]
     report["best"] = best
@@ -221,11 +254,17 @@ def find_rule(rows: list[dict], min_train: int = 40, min_test: int = 25) -> dict
 
 def rule_overrides(best: dict) -> dict:
     """Settings for the learned strategy from a validated rule."""
+    curve = best.get("curve")
     return {
         "launch_delay_sec": best["delay"], "launch_min_dev_sol": best["dev_min"],
         "launch_max_dev_sol": best["dev_max"], "launch_max_creator_launches": best["creator_max"],
         "launch_min_inflow_sol": best["inflow_min"], "launch_require_no_dump": best["no_dump"],
-        "launch_max_above_pct": best["above_max"],
-        "take_profits": [(best["tp"], 1.0)], "stop_loss_pct": round((1 - best["sl"]) * 100, 4),
+        "launch_max_above_pct": None,
+        "launch_min_real_sol": curve[0] if curve else None, "launch_max_real_sol": curve[1] if curve else None,
+        "launch_min_recent_flow": best.get("flow_min"),
+        "take_profits": [(best["tp"], 1.0)] if best["tp"] is not None else [],
+        "stop_loss_pct": round((1 - best["sl"]) * 100, 4),
+        "trailing_stop_pct": round(best["trail"] * 100, 4) if best.get("trail") is not None else 30.0,
+        "trail_activate_mult": TRAIL_ACTIVATE if best.get("trail") is not None else None,
         "time_stop_min": best["hold"] / 60, "time_stop_min_gain_pct": 100000,
     }

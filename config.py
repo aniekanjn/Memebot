@@ -92,6 +92,13 @@ class Settings:
     launch_max_creator_launches: int | None = None  # skip serial launchers (launches by this creator in 24 h)
     launch_min_inflow_sol: float | None = None  # SOL that must flow into the curve while waiting
     launch_require_no_dump: bool = False     # skip if the curve lost a dump-sized amount of SOL while waiting
+    launch_min_real_sol: float | None = None   # curve progress band: SOL really in the curve at entry
+    launch_max_real_sol: float | None = None
+    launch_min_recent_flow: float | None = None  # net SOL into the curve over the last ~10 s before entry
+    launch_mode: str = "launch"              # "launch": decide at launch; "momentum": scan young coins for a setup
+    momentum_min_age_sec: float = 60
+    momentum_max_age_sec: float = 300
+    trail_activate_mult: float | None = None   # trailing stop switches on once price reaches entry x this
 
     # Paper-trading costs, per buy and per sell. Research measured 4-10% per round trip
     # (pool fee ~1.25%, terminal/bot fee, priority tip, slippage), so 2% each way is realistic.
