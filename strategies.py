@@ -26,7 +26,7 @@ class StrategySpec:
     summary: str
     evidence: str
     overrides: dict = field(default_factory=dict)
-    kind: str = "spot"          # "spot": buys graduates; "perp_short": shorts futures; "manual": only your own buys
+    kind: str = "spot"          # "spot": buys Pump.fun graduates; "perp_short": shorts meme coin futures
 
     def settings(self, base: Settings) -> Settings:
         return replace(base, **self.overrides)
@@ -80,13 +80,6 @@ STRATEGIES: list[StrategySpec] = [
         summary="Bets against established meme coins on Hyperliquid futures when they are already falling and shorts are being paid. No leverage. Covers at +15% (loss) or −20% (profit).",
         evidence="Meme coins fell about 48% in 2026 and shorts usually earn funding, but squeezes are common and no independent study proves this profits.",
         kind="perp_short",
-    ),
-    StrategySpec(
-        id="manual",
-        name="Your picks",
-        summary="Coins you buy yourself with the Buy button on the Watching tab. Sold by the same rules as Fresh graduates, or with Sell now.",
-        evidence="Your own judgement, scored against the bot's strategies.",
-        kind="manual",
     ),
 ]
 

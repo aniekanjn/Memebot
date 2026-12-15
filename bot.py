@@ -144,8 +144,7 @@ class Bot:
         return ShortRunner(spec, s) if spec.kind == "perp_short" else Runner(spec, s)
 
     def spot_runners(self) -> list:
-        """Accounts that hold Pump.fun coins: the automatic strategies and Your picks."""
-        return [r for r in self.runners.values() if r.spec.kind in ("spot", "manual")]
+        return [r for r in self.runners.values() if r.spec.kind == "spot"]
 
     def short_runners(self) -> list:
         return [r for r in self.runners.values() if r.spec.kind == "perp_short"]
@@ -160,8 +159,8 @@ class Bot:
         return set().union(*(r.traded for r in self.runners.values()))
 
     def active_runners(self) -> list[Runner]:
-        """Enabled strategies that buy Pump.fun graduates automatically (not Your picks)."""
-        return [r for r in self.runners.values() if r.spec.kind == "spot" and r.enabled]
+        """Enabled strategies that trade Pump.fun graduates."""
+        return [r for r in self.spot_runners() if r.enabled]
 
     # ---------- saved state (survives restarts) ----------
     def save_state(self):
@@ -423,49 +422,6 @@ class Bot:
         await self._sell(runner, pos, 1.0, m, "sold by you")
         return True, f"Sold {pos.symbol}"
 
-    async def manual_buy(self, mint: str) -> tuple[bool, str]:
-        """Buy a coin yourself (paper money, Your picks account). The safety check still applies."""
-        r = self.runners.get("manual")
-        if not r or not mint:
-            return False, "Choose a coin first."
-        if mint in r.broker.positions:
-            return False, "You already hold this coin in Your picks."
-        can, why = r.broker.can_open()
-        if not can:
-            return False, f"Can't buy: {why}."
-        pairs = await self.dex.pairs([mint])
-        pair = strategy.pick_sol_pair(pairs.get(mint, []))
-        if not pair:
-            return False, "No SOL market for this coin yet. Try again in a minute."
-        w = self.watchlist.get(mint)
-        symbol = (pair.get("baseToken") or {}).get("symbol", "?")
-        dead = strategy.is_dead(pair, self.s)
-        if dead:
-            return False, f"Not bought: {dead}."
-        report_data = await self.rug.report(mint)
-        passed, reasons = safety.evaluate(report_data, self.s)
-        self.store.log_check(mint, symbol, "safety", passed, reasons)
-        if not passed:
-            if w:
-                w.symbol = symbol
-                self._reject(w, reasons)
-            return False, "Not bought, it failed the safety check: " + "; ".join(reasons[:2])
-        m = strategy.pair_metrics(pair)
-        if m["sol_usd"]:
-            self.sol_usd = m["sol_usd"]
-        r.settings()
-        pos = r.broker.buy(mint, symbol, m["price_sol"], m["sol_usd"], m["liquidity_usd"])
-        r.traded.add(mint)
-        self.last_prices[mint] = m["price_sol"]
-        if w:
-            w.symbol, w.status = symbol, "Bought by you"
-        self.store.log_trade(mint, symbol, "buy", pos.tokens, pos.entry_price, pos.cost_sol, 0.0, "bought by you",
-                             strategy=r.spec.id)
-        self.save_state()
-        log.info("You bought %s for %.3f SOL (paper)", symbol, pos.cost_sol)
-        await self.notify.send(f"PAPER BUY {symbol} (Your picks)\n{pos.cost_sol:.3f} SOL, market cap ${m['mcap']:,.0f}")
-        return True, f"Bought {symbol} for {pos.cost_sol:.3f} SOL"
-
     # ---------- 3b. meme coin futures shorts ----------
     async def shorts_loop(self):
         await asyncio.sleep(5)
@@ -573,18 +529,15 @@ class Bot:
                  "reasons": w.reasons, "checks": w.checks, "ready": w.ready, "best": w.best,
                  "ready_at": w.graduated_at + self.first_check_sec(),
                  "drop_at": w.graduated_at + self.track_window_sec()}
-                for w in sorted((w for w in self.watchlist.values() if not w.rejected),
-                                key=lambda w: (-(w.ready if w.checks else -1), -w.graduated_at))
+                for w in sorted(self.watchlist.values(), key=lambda w: (-(w.ready if w.checks else -1), -w.graduated_at))
             ][:60],
-            "watch_total": sum(1 for w in self.watchlist.values() if not w.rejected),
+            "watch_total": len(self.watchlist),
             "dead_dropped_today": self.dead_dropped if self.dead_day == time.strftime("%Y-%m-%d") else 0,
             "rejections": list(self.rejections),
             "trades": report.recent_trades(self.s.db_path, 60),
             "stats": report.summarize(self.s.db_path),
             "log": list(LOG_BUFFER.lines)[-60:],
             "update": self.updater.info(),
-            "manual_held": sorted(self.runners["manual"].broker.positions) if "manual" in self.runners else [],
-            "manual_size_sol": self.runners["manual"].broker.position_size_sol() if "manual" in self.runners else 0,
             "short_watch": short_watch,
             "short_status": short_status,
         }

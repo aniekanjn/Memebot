@@ -91,7 +91,7 @@ class App:
         s = self.bot.s
         from strategies import STRATEGIES
         out = [{"key": f"STRATEGY_{sp.id.upper()}", "label": sp.name, "help": sp.summary, "group": "Strategies to test",
-                "type": "bool", "value": s.strategy_enabled.get(sp.id, True)} for sp in STRATEGIES if sp.kind != "manual"]
+                "type": "bool", "value": s.strategy_enabled.get(sp.id, True)} for sp in STRATEGIES]
         for key, attr, typ, label, help_text, group in SETTINGS:
             val = getattr(s, attr)
             if attr == "take_profits":
@@ -127,14 +127,12 @@ class App:
         from strategies import STRATEGIES
         toggles = {}
         for sp in STRATEGIES:
-            if sp.kind == "manual":
-                continue
             key = f"STRATEGY_{sp.id.upper()}"
             if key in data:
                 on = str(data[key]).strip().lower() in ("1", "true", "yes", "on")
                 toggles[key] = (sp.id, on)
         if toggles:
-            after = {sp.id: s.strategy_enabled.get(sp.id, True) for sp in STRATEGIES if sp.kind != "manual"}
+            after = {sp.id: s.strategy_enabled.get(sp.id, True) for sp in STRATEGIES}
             after.update({sid: on for sid, on in toggles.values()})
             if not any(after.values()):
                 return False, "Keep at least one strategy switched on."
@@ -202,9 +200,6 @@ class App:
         if path == "/api/resume":
             self.bot.set_paused(False)
             return self._json({"ok": True, "message": "Buying resumed"})
-        if path == "/api/buy":
-            ok, msg = await self.bot.manual_buy(str(data.get("mint", "")))
-            return self._json({"ok": ok, "message": msg}, 200 if ok else 400)
         if path == "/api/sell":
             ok, msg = await self.bot.close_position(str(data.get("mint", "")), data.get("strategy"))
             return self._json({"ok": ok, "message": msg}, 200 if ok else 400)

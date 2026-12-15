@@ -390,7 +390,7 @@ def test_app_api(monkeypatch, tmp_path):
         status, state = await get_json(base + "/api/state")
         g = next(x for x in state["strategies"] if x["id"] == "graduate")
         assert status == 200 and g["balance_sol"] == s.starting_balance_sol and state["positions"] == []
-        assert len(state["strategies"]) == 6
+        assert len(state["strategies"]) == 5
 
         # pause / resume
         assert (await post_json(base + "/api/pause", {}))[0] == 200 and b.paused
@@ -876,88 +876,3 @@ def test_cover_short_from_the_app(tmp_path):
     r.broker.open("WIF", 1.0, now=time.time())
     ok, msg = asyncio.run(b.close_position("PERP:WIF", "short_memes"))
     assert ok and "Covered" in msg and not r.broker.positions
-
-
-
-# ---------- Buy button (Your picks) ----------
-def _manual_bot(monkeypatch, tmp_path, report=None, liq=40_000):
-    import bot as botmod
-
-    class FakeDex:
-        def __init__(self, *_):
-            pass
-
-        async def pairs(self, mints):
-            return {m: [dict(pair(liq=liq), baseToken={"address": m, "symbol": "PICK"})] for m in mints}
-
-    class FakeRug:
-        def __init__(self, *_):
-            pass
-
-        async def report(self, mint):
-            return report if report is not None else clean_report()
-
-    monkeypatch.setattr(botmod, "DexScreener", FakeDex)
-    monkeypatch.setattr(botmod, "RugCheck", FakeRug)
-    return botmod, botmod.Bot(S(db_path=str(tmp_path / "m.db")))
-
-
-def test_manual_buy(monkeypatch, tmp_path):
-    botmod, b = _manual_bot(monkeypatch, tmp_path)
-    b.watchlist["COIN"] = botmod.Watched(mint="COIN", graduated_at=time.time() - 60)
-    ok, msg = asyncio.run(b.manual_buy("COIN"))
-    assert ok and msg.startswith("Bought PICK")
-    r = b.runners["manual"]
-    assert set(r.broker.positions) == {"COIN"} and b.watchlist["COIN"].status == "Bought by you"
-    assert all(not x.broker.positions for sid, x in b.runners.items() if sid != "manual")   # other accounts untouched
-    assert b.store.db.execute("SELECT strategy, reason FROM trades").fetchone() == ("manual", "bought by you")
-    ok, msg = asyncio.run(b.manual_buy("COIN"))
-    assert not ok and "already hold" in msg
-    snap = b.snapshot()
-    assert snap["manual_held"] == ["COIN"] and snap["manual_size_sol"] > 0
-    assert any(x["id"] == "manual" and x["open"] == 1 for x in snap["strategies"])
-    # your picks are sold by the normal exit rules
-    pos = r.broker.positions["COIN"]
-    assert strategy.exit_actions(pos, pos.entry_price * 0.6, 40_000, time.time(), r.settings())[0][0] == 1.0
-
-
-def test_manual_buy_still_blocks_scams(monkeypatch, tmp_path):
-    bad = clean_report()
-    bad["freezeAuthority"] = "DEV"
-    botmod, b = _manual_bot(monkeypatch, tmp_path, report=bad)
-    b.watchlist["SCAM"] = botmod.Watched(mint="SCAM", graduated_at=time.time() - 60)
-    ok, msg = asyncio.run(b.manual_buy("SCAM"))
-    assert not ok and "freeze authority" in msg and not b.runners["manual"].broker.positions
-    assert b.watchlist["SCAM"].rejected and b.rejections[0]["mint"] == "SCAM"
-    assert all(w["mint"] != "SCAM" for w in b.snapshot()["watchlist"])   # hidden from the list straight away
-
-
-def test_manual_buy_refuses_dead_coins(monkeypatch, tmp_path):
-    botmod, b = _manual_bot(monkeypatch, tmp_path, liq=500)
-    ok, msg = asyncio.run(b.manual_buy("DEAD"))
-    assert not ok and "pool emptied" in msg
-
-
-def test_scan_never_buys_for_your_picks(monkeypatch, tmp_path):
-    botmod, b = _manual_bot(monkeypatch, tmp_path)
-    b.watchlist["AUTO"] = botmod.Watched(mint="AUTO", graduated_at=time.time() - 5 * 60)
-    asyncio.run(b.scan_once())
-    assert not b.runners["manual"].broker.positions
-
-
-def test_buy_endpoint_and_no_manual_switch(monkeypatch, tmp_path):
-    from net import post_json
-    from server import App
-    botmod, b = _manual_bot(monkeypatch, tmp_path)
-
-    async def run():
-        app = App(b, port=0, env_path=str(tmp_path / ".env"))
-        await app.start()
-        status, r = await post_json(f"http://127.0.0.1:{app.port}/api/buy", {"mint": "X1"})
-        app.server.close()
-        return status, r
-
-    status, r = asyncio.run(run())
-    assert status == 200 and r["ok"] and "X1" in b.runners["manual"].broker.positions
-    keys = [f["key"] for f in App(b, env_path=str(tmp_path / ".env")).settings_payload()]
-    assert "STRATEGY_MANUAL" not in keys

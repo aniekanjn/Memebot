@@ -175,7 +175,6 @@
   .checks .ok .val { color: var(--green); }
   .checks > div { display: contents; }
   .coin-foot { margin-top: 8px; font-size: 13px; color: var(--muted); }
-  .coin-buy { display: flex; justify-content: flex-end; margin-top: 10px; }
   .dropped-note { font-size: 14px; color: var(--muted); margin: 10px 2px 0; }
   .bars .bar { padding: 10px 16px; border-bottom: 1px solid var(--line); }
   .bars .bar:last-child { border-bottom: 0; }
@@ -343,7 +342,7 @@ const dexLink = (mint, text) => `<a href="https://dexscreener.com/solana/${esc(m
 
 function toast(msg) {
   const t = $("toast"); t.textContent = msg; t.classList.add("show");
-  clearTimeout(toast.timer); toast.timer = setTimeout(() => t.classList.remove("show"), Math.max(2400, msg.length * 70));
+  clearTimeout(toast.timer); toast.timer = setTimeout(() => t.classList.remove("show"), 2400);
 }
 async function api(path, body) {
   const r = await fetch(path, body === undefined ? {} : { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
@@ -507,12 +506,6 @@ document.addEventListener("click", (e) => {
   if (b.classList.contains("lb")) window.scrollTo({ top: 0, behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
 });
 
-function buyRow(s, w, name) {
-  const held = (s.manual_held || []).includes(w.mint);
-  return `<div class="coin-buy">${held ? '<span class="tag ok">In Your picks</span>'
-    : `<button class="btn" type="button" data-buy="${esc(w.mint)}" data-sym="${esc(name)}">Buy ${sol(s.manual_size_sol)} SOL</button>`}</div>`;
-}
-
 function renderWatch(s) {
   $("watchCount").textContent = s.watch_total || "";
   $("watchlist").innerHTML = s.watchlist.length ? s.watchlist.map((w) => {
@@ -521,7 +514,7 @@ function renderWatch(s) {
     if (!w.checks || !w.checks.length) {
       const waiting = Date.now() / 1000 < w.ready_at;
       return `<div class="coin"><div class="coin-top"><span class="sym">${dexLink(w.mint, name)}</span><span class="age num">${age}</span></div>
-        <div class="coin-foot"><span class="tag wait">${waiting ? "First check " + inSec(w.ready_at) : esc(w.status)}</span></div>${buyRow(s, w, name)}</div>`;
+        <div class="coin-foot"><span class="tag wait">${waiting ? "First check " + inSec(w.ready_at) : esc(w.status)}</span></div></div>`;
     }
     const passed = w.status.startsWith("Passed");
     const color = passed ? "up" : w.ready < 50 ? "down" : "";
@@ -536,7 +529,7 @@ function renderWatch(s) {
       <div class="coin-top"><span class="sym">${dexLink(w.mint, name)}</span>
         <span class="ready num ${color}">${w.ready}%<small>ready</small></span><span class="age num">${age}</span></div>
       <div class="checks">${rows}</div>
-      <div class="coin-foot">${foot}</div>${buyRow(s, w, name)}</div>`;
+      <div class="coin-foot">${foot}</div></div>`;
   }).join("") + (s.watch_total > s.watchlist.length ? `<div class="empty">Showing the ${s.watchlist.length} closest of ${s.watch_total} coins being tracked.</div>` : "")
     : `<div class="empty"><strong>Waiting for new coins</strong>New coins usually show up every few minutes. Survivors are tracked for up to 24 hours.</div>`;
   $("droppedNote").textContent = s.dead_dropped_today ? `${s.dead_dropped_today} dead or drained coin${s.dead_dropped_today === 1 ? "" : "s"} dropped today without waiting.` : "";
@@ -604,15 +597,6 @@ $("installUpdBtn").addEventListener("click", async () => {
 });
 
 /* ---------- actions ---------- */
-document.addEventListener("click", async (e) => {
-  const b = e.target.closest("[data-buy]"); if (!b) return;
-  const size = state ? sol(state.manual_size_sol) : "";
-  if (!confirm(`Buy ${b.dataset.sym} with ${size} SOL of paper money?\n\nIt goes into your "Your picks" account. The safety check runs first, so scam coins are still refused.`)) return;
-  b.disabled = true; b.textContent = "Checking safety…";
-  try { const r = await api("/api/buy", { mint: b.dataset.buy }); toast(r.message); }
-  catch (err) { toast(err.message); b.disabled = false; b.textContent = `Buy ${size} SOL`; }
-  poll();
-});
 $("pauseBtn").addEventListener("click", async () => {
   try { const r = await api(state && state.paused ? "/api/resume" : "/api/pause", {}); toast(r.message); poll(); }
   catch (e) { toast(e.message); }
