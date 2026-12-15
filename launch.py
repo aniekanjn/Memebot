@@ -340,6 +340,10 @@ class LaunchDesk:
                 age = now - sh["t0"]
                 if not (rs.momentum_min_age_sec <= age <= rs.momentum_max_age_sec):
                     continue
+                if rs.launch_max_dev_sol is not None and sh["dev_sol"] > rs.launch_max_dev_sol:
+                    continue                   # big creator buys go with insider bundles
+                if rs.launch_max_creator_launches is not None and sh.get("creator_n", 1) > rs.launch_max_creator_launches:
+                    continue                   # serial launchers
                 last = sh["path"][-1]
                 real = last[3] - VIRTUAL_SOL_START
                 if last[2] or not ((rs.launch_min_real_sol or 0) <= real <= (rs.launch_max_real_sol or 1e9)):

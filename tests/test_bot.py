@@ -41,9 +41,9 @@ def _with_test_strategies(monkeypatch):
     monkeypatch.setattr(_bot, "BY_ID", {sp.id: sp for sp in specs})
 
 
-def test_app_has_six_strategies():
+def test_app_has_seven_strategies():
     assert REAL_IDS == ["survivor", "short_memes", "launch_scalp", "launch_survivor", "launch_momentum",
-                        "launch_learned"]
+                        "launch_best", "launch_learned"]
 
 
 def S(**kw):
@@ -664,7 +664,7 @@ def test_strategy_toggles_via_settings(tmp_path):
     ok, _ = app.apply_settings({"STRATEGY_GRADUATE": "0"})
     assert ok and not b.runners["graduate"].enabled
     assert "STRATEGY_GRADUATE=0" in (tmp_path / ".env").read_text()
-    ok, msg = app.apply_settings({k: "0" for k in ("STRATEGY_GRADUATE", "STRATEGY_SURVIVOR", "STRATEGY_SURVIVOR_DAY", "STRATEGY_RUNNER", "STRATEGY_SHORT_MEMES", "STRATEGY_LAUNCH", "STRATEGY_LAUNCH_SURVIVOR", "STRATEGY_LAUNCH_LEARNED", "STRATEGY_LAUNCH_RUNNER", "STRATEGY_LAUNCH_MOMENTUM", "STRATEGY_LAUNCH_SCALP")})
+    ok, msg = app.apply_settings({k: "0" for k in ("STRATEGY_GRADUATE", "STRATEGY_SURVIVOR", "STRATEGY_SURVIVOR_DAY", "STRATEGY_RUNNER", "STRATEGY_SHORT_MEMES", "STRATEGY_LAUNCH", "STRATEGY_LAUNCH_SURVIVOR", "STRATEGY_LAUNCH_LEARNED", "STRATEGY_LAUNCH_RUNNER", "STRATEGY_LAUNCH_MOMENTUM", "STRATEGY_LAUNCH_SCALP", "STRATEGY_LAUNCH_BEST")})
     assert not ok and "at least one" in msg
     fields = app.settings_payload()
     assert fields[0]["type"] == "bool" and fields[0]["value"] is False
@@ -1155,7 +1155,7 @@ def test_first_minute_survivor_strategy(monkeypatch, tmp_path):
     b = botmod.Bot(S(db_path=str(tmp_path / "sv.db")))
     b.sol_usd = 100.0
     b.s.book_rules = False      # this test is about other rules
-    b.s.strategy_enabled = {"launch": False, "launch_learned": False, "launch_runner": False, "launch_momentum": False, "launch_scalp": False}
+    b.s.strategy_enabled = {"launch": False, "launch_learned": False, "launch_runner": False, "launch_momentum": False, "launch_scalp": False, "launch_best": False}
     r, d = b.runners["launch_survivor"], b.launch_desk
 
     def launch(mint, dev=1.0, creator=None):
@@ -1235,7 +1235,7 @@ def test_launch_momentum_buys_mid_curve_on_buying_pressure(monkeypatch, tmp_path
     b.sol_usd = 100.0
     b.s.book_rules = False      # this test is about other rules
     b.s.strategy_enabled = {k: k == "launch_momentum" for k in ("launch", "launch_survivor", "launch_learned",
-                                                                 "launch_runner", "launch_momentum", "launch_scalp")}
+                                                                 "launch_runner", "launch_momentum", "launch_scalp", "launch_best")}
     r, d = b.runners["launch_momentum"], b.launch_desk
     b.on_new_token(_launch_ev("MO", dev=0.5))
     assert ("launch_momentum", "MO") not in d.pending                 # doesn't buy at launch
@@ -1344,7 +1344,7 @@ def test_scalper_waits_until_the_price_rises(monkeypatch, tmp_path):
     b.sol_usd = 100.0
     b.s.book_rules = False      # this test is about other rules
     b.s.strategy_enabled = {k: k == "launch_scalp" for k in ("launch", "launch_survivor", "launch_learned",
-                                                              "launch_runner", "launch_momentum", "launch_scalp")}
+                                                              "launch_runner", "launch_momentum", "launch_scalp", "launch_best")}
     r, d = b.runners["launch_scalp"], b.launch_desk
     clock = [1000.0]
     monkeypatch.setattr(launchmod.time, "time", lambda: clock[0])
@@ -1395,6 +1395,7 @@ def test_momentum_entry_is_replayed_with_each_exit():
     keys = [insights.exit_key("mom", *e) for e, _ in insights.MOMO_EXITS]
     assert all(k in r for k in keys)
     assert r[keys[3]] > r[keys[0]] > r[keys[2]] > 0          # steady rise: bigger target earns more
+    assert r[insights.exit_key("best", *insights.BEST_EXIT)] == r[keys[3]]   # same entry, +15% target
     rep = insights.find_rule([{"ts": 1, "dev_sol": 1, "creator_n": 1, "feats": {"_v": insights.FORMAT}, "results": r}])
     assert [x["label"] for x in rep["by_signal"] if x["label"].startswith("Launch momentum")][0].endswith("6 min")
 
@@ -1447,7 +1448,7 @@ def test_launch_buys_only_with_a_book_pattern(monkeypatch, tmp_path):
     b = botmod.Bot(S(db_path=str(tmp_path / "bk.db")))
     b.sol_usd = 100.0
     b.s.strategy_enabled = {k: k == "launch" for k in ("launch", "launch_survivor", "launch_learned",
-                                                       "launch_momentum", "launch_scalp")}
+                                                       "launch_momentum", "launch_scalp", "launch_best")}
     r, d = b.runners["launch"], b.launch_desk
     b.on_new_token(_launch_ev("BK", dev=1.5))
     curves["CURVE_BK"] = {"price_sol": 1e-8, "v_sol": 31.0, "real_sol": 1, "complete": False, "mcap_sol": 30}
@@ -1601,3 +1602,48 @@ def test_book_tuner_switches_only_when_proven(tmp_path):
     assert b.runners["launch_scalp"].settings().book_candle_sec == 20
     assert b.runners["launch_scalp"].settings().book_swing_pct == 6
     assert any(x["strategy"] == "Launch scalper" and x["validated"] for x in rep["book_tuning"])
+
+
+
+def test_best_of_research_skips_serial_and_big_creators(monkeypatch, tmp_path):
+    import bot as botmod
+    import launch as launchmod
+    curves = {}
+
+    async def fake_read(keys):
+        return {k: dict(curves[k]) for k in keys if k in curves}
+
+    monkeypatch.setattr(launchmod, "read_curves", fake_read)
+    b = botmod.Bot(S(db_path=str(tmp_path / "best.db")))
+    b.sol_usd = 100.0
+    b.s.book_rules = False          # this test is about the strategy's own filters
+    b.s.strategy_enabled = {k: k == "launch_best" for k in ("launch", "launch_survivor", "launch_learned",
+                                                            "launch_momentum", "launch_scalp", "launch_best")}
+    r, d = b.runners["launch_best"], b.launch_desk
+    s = r.settings()
+    assert s.take_profits == [(1.15, 1.0)] and s.stop_loss_pct == 15 and s.time_stop_min == 6
+
+    def launch(mint, dev, creator):
+        ev = _launch_ev(mint, dev=dev)
+        ev["traderPublicKey"] = creator
+        b.on_new_token(ev)
+        curves["CURVE_" + mint] = {"price_sol": 3e-8, "v_sol": 40.0, "real_sol": 10, "complete": False,
+                                   "mcap_sol": 30}
+
+    launch("BIG", 3.0, "whale")                     # creator bought over 2 SOL
+    launch("SER", 1.0, "serial")
+    launch("SER2", 1.0, "serial")                    # creator's second launch today
+    launch("OK", 1.0, "fresh")
+    for m in ("BIG", "SER", "SER2", "OK"):
+        d.shadow[m]["t0"] -= 90
+
+    def tick(v):
+        for m in ("BIG", "SER", "SER2", "OK"):
+            curves["CURVE_" + m].update(v_sol=v, price_sol=3e-8 * (v / 30) ** 2)
+        asyncio.run(d.cycle(b, b.launch_runners()))
+
+    tick(40.0)
+    tick(52.0)                                       # 22 SOL in the curve, strong buying, all four qualify
+    assert {m for (sid, m) in d.pending if sid == "launch_best"} == {"OK", "SER"}
+    tick(52.5)
+    assert set(r.broker.positions) == {"OK", "SER"}  # SER was the creator's first launch at the time

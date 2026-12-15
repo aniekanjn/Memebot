@@ -72,6 +72,7 @@ def exit_key(delay: int, tp, sl: float, trail, hold: int) -> str:
 BOOK_CANDLE_SEC, BOOK_SWING_PCT = 10, 10       # default for the live launch strategies
 # Book settings the tuner tries: (candle length in seconds, smallest impulse wave in %)
 BOOK_GRID = [(10, 6), (10, 10), (10, 15), (20, 6), (20, 10), (20, 15)]
+BEST_EXIT = (1.15, 0.85, None, 360)             # Best of the research: +15% / −15%, 6 min
 SURV_EXIT = (None, 0.8, 0.25, 600)              # Launch survivors: trailing 25% once up 20%, −20% stop, 10 min
 
 
@@ -199,6 +200,7 @@ def simulate(path: list[tuple], dev_sol: float, launch_px: float) -> dict:
             results[exit_key(d, tp, sl, tr, hold)] = r
     mi = _momentum_index(path)
     if mi is not None:
+        results[exit_key("best", *BEST_EXIT)] = _exits_from(path, mi, [BEST_EXIT])[BEST_EXIT]
         ex = [e for e, _ in MOMO_EXITS]
         for e, r in _exits_from(path, mi, ex).items():
             results[exit_key("mom", *e)] = r
@@ -214,7 +216,9 @@ def simulate(path: list[tuple], dev_sol: float, launch_px: float) -> dict:
     mbi = _first(path, lambda i: _momentum_at(path, i) and book_ok(i), 300)
     if mbi is not None:
         e = MOMO_EXITS[0][0]
-        results[exit_key("mombook", *e)] = _exits_from(path, mbi, [e])[e]
+        res = _exits_from(path, mbi, [e, BEST_EXIT])
+        results[exit_key("mombook", *e)] = res[e]
+        results[exit_key("bestbook", *BEST_EXIT)] = res[BEST_EXIT]
     # the tuner: the same three launch entries under each book setting
     for cs_sec, sw in BOOK_GRID:
         ok = book_ok if (cs_sec, sw) == (BOOK_CANDLE_SEC, BOOK_SWING_PCT) else _book_ok_at(path, cs_sec, sw)
@@ -333,7 +337,12 @@ def find_rule(rows: list[dict], min_train: int = 40, min_test: int = 25) -> dict
     ]
     kb_s, kb_m = exit_key("book", *SCALP_EXIT), exit_key("book", *MOMO_EXITS[0][0])
     krb, kmb = exit_key("risebook", *SCALP_EXIT), exit_key("mombook", *MOMO_EXITS[0][0])
+    kbest, kbestb = exit_key("best", *BEST_EXIT), exit_key("bestbook", *BEST_EXIT)
+    best_ok = lambda r: r["dev_sol"] <= 2.0 and r["creator_n"] <= 1   # noqa: E731
     signals += [
+        ("Best of the research: mid-curve, first-time creator, ≤2 SOL buy, +15% / −15%, 6 min",
+         lambda r: kbest in r["results"] and best_ok(r), kbest),
+        ("Best of the research, with book pattern", lambda r: kbestb in r["results"] and best_ok(r), kbestb),
         ("Book pattern only, any coin: +14% / −21%, 5 min", lambda r: kb_s in r["results"], kb_s),
         ("Book pattern only, any coin: +8% / −18%, 6 min", lambda r: kb_m in r["results"], kb_m),
         ("Scalper with book pattern: +14% / −21%, 5 min",

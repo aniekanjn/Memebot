@@ -101,6 +101,22 @@ STRATEGIES: list[StrategySpec] = [
         },
     ),
     StrategySpec(
+        id="launch_best",
+        name="Best of the research",
+        summary="Combines what made money in What's working: buys coins 1–5 minutes old with 19–80 SOL in the curve and 0.25+ SOL of net buying in the last 10 seconds, but only from creators on their first launch today who bought 2 SOL or less. Sells at +15%, stop-loss −15%, out after 6 minutes.",
+        evidence="From your research rows: mid-curve buying with +15% / −15% exits made +7.7% a trade (73% won, 11 launches); +15% beat +5% and +8% targets; creators with 2+ launches today lost 28.2% and creator buys over 2 SOL lost 16.8%. Small samples, so not yet proven.",
+        kind="launch",
+        overrides={
+            "launch_mode": "momentum", "momentum_min_age_sec": 60, "momentum_max_age_sec": 300,
+            "launch_min_real_sol": 19.0, "launch_max_real_sol": 80.0, "launch_min_recent_flow": 0.25,
+            "launch_max_dev_sol": 2.0, "launch_max_creator_launches": 1,
+            "position_size_pct": 1.0, "max_open_positions": 10,
+            "stop_loss_pct": 15, "take_profits": [(1.15, 1.0)],
+            "time_stop_min": 6, "time_stop_min_gain_pct": 100000,
+            "rug_liquidity_drop_pct": 60, "sim_fee_pct": 2.25,
+        },
+    ),
+    StrategySpec(
         id="launch_learned",
         name="Launch sniper, learned",
         summary="Uses the launch rule that made money on newer launches it was not chosen on. Sits idle until such a rule exists. Re-checked every 20 minutes.",
