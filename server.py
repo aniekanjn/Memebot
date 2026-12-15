@@ -1,0 +1,218 @@
+"""Local web app for the bot (standard library only).
+
+Serves the dashboard at http://127.0.0.1:8080 and a small JSON API.
+It only listens on this device (127.0.0.1), so nobody else on the network can reach it.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+from urllib.parse import urlparse
+
+from config import _parse_take_profits
+
+log = logging.getLogger("app")
+
+UI_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ui")
+STATIC = {
+    "/": ("index.html", "text/html; charset=utf-8"),
+    "/index.html": ("index.html", "text/html; charset=utf-8"),
+    "/manifest.json": ("manifest.json", "application/manifest+json"),
+    "/icon.svg": ("icon.svg", "image/svg+xml"),
+}
+
+# env key, attribute, type, label, help, group
+SETTINGS = [
+    ("POSITION_SIZE_PCT", "position_size_pct", float, "Trade size (% of balance)", "How much of each strategy's balance one trade uses.", "Money"),
+    ("MAX_OPEN_POSITIONS", "max_open_positions", int, "Most trades open at once", "", "Money"),
+    ("DAILY_LOSS_LIMIT_PCT", "daily_loss_limit_pct", float, "Daily loss limit (%)", "No new buys for the rest of the day after losing this much.", "Money"),
+    ("STARTING_BALANCE_SOL", "starting_balance_sol", float, "Starting balance (SOL)", "Each strategy starts with this much. Used when you reset.", "Money"),
+    ("WATCH_DELAY_SEC", "watch_delay_sec", int, "Wait after graduation (seconds)", "Most rugs show themselves in the first few minutes.", "Fresh graduates strategy"),
+    ("MIN_LIQUIDITY_USD", "min_liquidity_usd", float, "Minimum liquidity ($)", "", "Fresh graduates strategy"),
+    ("MIN_VOLUME_M5_USD", "min_volume_m5_usd", float, "Minimum 5-minute volume ($)", "", "Fresh graduates strategy"),
+    ("MIN_BUYS_M5", "min_buys_m5", int, "Minimum buys in 5 minutes", "", "Fresh graduates strategy"),
+    ("MIN_BUY_SELL_RATIO_M5", "min_buy_sell_ratio_m5", float, "Minimum buys per sell", "1.2 means 12 buys for every 10 sells.", "Fresh graduates strategy"),
+    ("MAX_PRICE_CHANGE_H1_PCT", "max_price_change_h1_pct", float, "Skip coins already up more than (% in 1 hour)", "", "Fresh graduates strategy"),
+    ("DEAD_LIQUIDITY_USD", "dead_liquidity_usd", float, "Drop coins whose pool falls below ($)", "Also dropped: coins with no trades in the last 5 minutes.", "Fresh graduates strategy"),
+    ("MAX_TOP10_PCT", "max_top10_pct", float, "Most the top 10 wallets may hold (%)", "", "Safety"),
+    ("MIN_LP_LOCKED_PCT", "min_lp_locked_pct", float, "Liquidity that must be locked or burned (%)", "", "Safety"),
+    ("STOP_LOSS_PCT", "stop_loss_pct", float, "Stop-loss (%)", "Sell everything after this drop from the buy price.", "Fresh graduates strategy"),
+    ("TAKE_PROFITS", "take_profits", str, "Take-profit steps", "2:50,5:50 means: at 2x sell 50% of what is left, at 5x sell 50% again.", "Fresh graduates strategy"),
+    ("TRAILING_STOP_PCT", "trailing_stop_pct", float, "Trailing stop (%)", "After the first take-profit, sell if price falls this much from its high.", "Fresh graduates strategy"),
+    ("TIME_STOP_MIN", "time_stop_min", int, "Time stop (minutes)", "Sell a trade that is not up 10% after this long.", "Fresh graduates strategy"),
+    ("COST_PER_TRADE_PCT", "sim_fee_pct", float, "Cost of each buy and each sell (%)", "Pool fee, bot fee, priority tip and slippage. Research measured about 2% each way.", "Money"),
+    ("AUTO_UPDATE", "auto_update", bool, "Install updates automatically", "The bot checks GitHub every 10 minutes and restarts itself with the new version. Your settings, balances and trades are kept.", "Updates"),
+    ("TELEGRAM_BOT_TOKEN", "telegram_bot_token", str, "Telegram bot token", "Optional. Get one from @BotFather.", "Alerts"),
+    ("TELEGRAM_CHAT_ID", "telegram_chat_id", str, "Telegram chat ID", "", "Alerts"),
+]
+
+
+def _tp_to_text(levels) -> str:
+    return ",".join(f"{m:g}:{f * 100:g}" for m, f in levels)
+
+
+def update_env_file(path: str, values: dict[str, str]) -> None:
+    lines = []
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    seen = set()
+    for i, line in enumerate(lines):
+        key = line.split("=", 1)[0].strip()
+        if "=" in line and not line.lstrip().startswith("#") and key in values:
+            lines[i] = f"{key}={values[key]}"
+            seen.add(key)
+    for key, val in values.items():
+        if key not in seen:
+            lines.append(f"{key}={val}")
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+    os.replace(tmp, path)
+
+
+class App:
+    def __init__(self, bot, host: str = "127.0.0.1", port: int = 8080, env_path: str = ".env"):
+        self.bot = bot
+        self.host = host
+        self.port = port
+        self.env_path = env_path
+        self.server: asyncio.base_events.Server | None = None
+
+    async def start(self):
+        self.server = await asyncio.start_server(self._handle, self.host, self.port)
+        self.port = self.server.sockets[0].getsockname()[1]
+        log.info("App ready: open http://%s:%s in your browser", self.host, self.port)
+
+    # ---------- settings ----------
+    def settings_payload(self) -> list[dict]:
+        s = self.bot.s
+        from strategies import STRATEGIES
+        out = [{"key": f"STRATEGY_{sp.id.upper()}", "label": sp.name, "help": sp.summary, "group": "Strategies to test",
+                "type": "bool", "value": s.strategy_enabled.get(sp.id, True)} for sp in STRATEGIES]
+        for key, attr, typ, label, help_text, group in SETTINGS:
+            val = getattr(s, attr)
+            if attr == "take_profits":
+                val = _tp_to_text(val)
+            ftype = "bool" if typ is bool else "text" if typ is str else "number"
+            out.append({"key": key, "label": label, "help": help_text, "group": group, "type": ftype, "value": val})
+        return out
+
+    def apply_settings(self, data: dict) -> tuple[bool, str]:
+        s = self.bot.s
+        parsed: dict[str, tuple[str, object, str]] = {}
+        for key, attr, typ, label, _h, _g in SETTINGS:
+            if key not in data:
+                continue
+            raw = str(data[key]).strip()
+            try:
+                if attr == "take_profits":
+                    val = _parse_take_profits(raw)
+                    if not val or any(m <= 1 or not 0 < f <= 1 for m, f in val):
+                        raise ValueError
+                elif typ is bool:
+                    val = raw.lower() in ("1", "true", "yes", "on")
+                    raw = "1" if val else "0"
+                elif typ is str:
+                    val = raw
+                else:
+                    val = typ(float(raw)) if typ is int else typ(raw)
+                    if val < 0:
+                        raise ValueError
+            except ValueError:
+                return False, f"Check “{label}”: {raw or 'empty'} is not a valid value."
+            parsed[key] = (attr, val, raw)
+        from strategies import STRATEGIES
+        toggles = {}
+        for sp in STRATEGIES:
+            key = f"STRATEGY_{sp.id.upper()}"
+            if key in data:
+                on = str(data[key]).strip().lower() in ("1", "true", "yes", "on")
+                toggles[key] = (sp.id, on)
+        if toggles:
+            after = {sp.id: s.strategy_enabled.get(sp.id, True) for sp in STRATEGIES}
+            after.update({sid: on for sid, on in toggles.values()})
+            if not any(after.values()):
+                return False, "Keep at least one strategy switched on."
+        for key, (attr, val, _raw) in parsed.items():
+            setattr(s, attr, val)
+        for key, (sid, on) in toggles.items():
+            s.strategy_enabled[sid] = on
+        self.bot.updater.auto = s.auto_update
+        self.bot.notify.token = s.telegram_bot_token
+        self.bot.notify.chat_id = s.telegram_chat_id
+        values = {k: v[2] for k, v in parsed.items()}
+        values.update({k: "1" if on else "0" for k, (_sid, on) in toggles.items()})
+        update_env_file(self.env_path, values)
+        return True, "Settings saved"
+
+    # ---------- HTTP ----------
+    async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+        try:
+            head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 10)
+            lines = head.decode("latin-1").split("\r\n")
+            method, target, _ = lines[0].split(" ", 2)
+            headers = {}
+            for line in lines[1:]:
+                if ":" in line:
+                    k, v = line.split(":", 1)
+                    headers[k.strip().lower()] = v.strip()
+            length = min(int(headers.get("content-length", 0) or 0), 65536)
+            body = await reader.readexactly(length) if length else b""
+            status, ctype, payload = await self.route(method, urlparse(target).path, body)
+        except Exception as e:  # never let one bad request hurt the bot
+            log.debug("bad request: %s", e)
+            status, ctype, payload = 400, "application/json", b'{"ok":false,"message":"Bad request"}'
+        reason = {200: "OK", 400: "Bad Request", 404: "Not Found", 405: "Method Not Allowed"}.get(status, "OK")
+        writer.write(
+            f"HTTP/1.1 {status} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {len(payload)}\r\n"
+            f"Cache-Control: no-store\r\nConnection: close\r\n\r\n".encode() + payload
+        )
+        try:
+            await writer.drain()
+        finally:
+            writer.close()
+
+    def _json(self, obj, status: int = 200):
+        return status, "application/json", json.dumps(obj, default=str).encode()
+
+    async def route(self, method: str, path: str, body: bytes):
+        if method == "GET" and path in STATIC:
+            name, ctype = STATIC[path]
+            with open(os.path.join(UI_DIR, name), "rb") as f:
+                return 200, ctype, f.read()
+        if method == "GET" and path == "/api/state":
+            return self._json(self.bot.snapshot())
+        if method == "GET" and path == "/api/settings":
+            return self._json(self.settings_payload())
+        if method != "POST":
+            return self._json({"ok": False, "message": "Not found"}, 404)
+
+        data = json.loads(body or b"{}")
+        if path == "/api/settings":
+            ok, msg = self.apply_settings(data)
+            return self._json({"ok": ok, "message": msg}, 200 if ok else 400)
+        if path == "/api/pause":
+            self.bot.set_paused(True)
+            return self._json({"ok": True, "message": "Buying paused"})
+        if path == "/api/resume":
+            self.bot.set_paused(False)
+            return self._json({"ok": True, "message": "Buying resumed"})
+        if path == "/api/sell":
+            ok, msg = await self.bot.close_position(str(data.get("mint", "")), data.get("strategy"))
+            return self._json({"ok": ok, "message": msg}, 200 if ok else 400)
+        if path == "/api/update/check":
+            await self.bot.updater.check()
+            u = self.bot.updater.info()
+            return self._json({"ok": True, "message": u["status"], "update": u})
+        if path == "/api/update/install":
+            ok, msg = await self.bot.updater.install()
+            if ok:
+                asyncio.get_running_loop().call_later(1.5, self.bot.updater.restart)
+            return self._json({"ok": ok, "message": msg}, 200 if ok else 400)
+        if path == "/api/reset":
+            self.bot.reset_account()
+            return self._json({"ok": True, "message": "Paper accounts reset"})
+        return self._json({"ok": False, "message": "Not found"}, 404)

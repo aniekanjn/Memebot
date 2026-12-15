@@ -1,0 +1,642 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#F3F5F1">
+<title>Memebot</title>
+<link rel="manifest" href="/manifest.json">
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,400;12..96,500;12..96,700;12..96,800&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --paper: #F3F5F1;
+    --sheet: #FBFCFA;
+    --grid: rgba(36, 64, 200, 0.07);
+    --ink: #1A1F36;
+    --muted: #666B82;
+    --line: #D9DDE3;
+    --blue: #2440C8;
+    --blue-soft: #E6EAFB;
+    --red: #C8322A;
+    --red-soft: #FBE9E7;
+    --green: #1D7A47;
+    --green-soft: #E3F2E9;
+    --amber: #A86A00;
+    --amber-soft: #FBF0D9;
+    --font: "Bricolage Grotesque", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    --nav-h: 64px;
+  }
+  * { box-sizing: border-box; }
+  html { -webkit-text-size-adjust: 100%; background: var(--paper); }
+  body {
+    margin: 0;
+    font-family: var(--font);
+    color: var(--ink);
+    background-color: var(--paper);
+    background-image:
+      linear-gradient(var(--grid) 1px, transparent 1px),
+      linear-gradient(90deg, var(--grid) 1px, transparent 1px);
+    background-size: 22px 22px;
+    font-size: 16px;
+    line-height: 1.45;
+    padding-bottom: calc(var(--nav-h) + env(safe-area-inset-bottom) + 16px);
+    min-height: 100vh;
+  }
+  .num { font-variant-numeric: tabular-nums; }
+  button { font: inherit; color: inherit; cursor: pointer; }
+  :focus-visible { outline: 3px solid var(--blue); outline-offset: 2px; border-radius: 6px; }
+  .wrap { max-width: 560px; margin: 0 auto; padding: 0 16px; }
+
+  /* header */
+  header { position: sticky; top: 0; z-index: 5; background: rgba(243,245,241,0.92); backdrop-filter: blur(6px); border-bottom: 1px solid var(--line); }
+  header .wrap { display: flex; align-items: center; gap: 10px; height: 56px; }
+  .brand { font-weight: 800; font-size: 20px; letter-spacing: -0.02em; margin-right: auto; }
+  .chip { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 500; padding: 4px 10px; border-radius: 999px; background: var(--green-soft); color: var(--green); }
+  .chip::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+  .chip.off { background: var(--red-soft); color: var(--red); }
+  .chip.paused { background: var(--amber-soft); color: var(--amber); }
+  .btn { border: 1.5px solid var(--ink); background: var(--sheet); border-radius: 10px; padding: 7px 14px; font-weight: 600; font-size: 14px; }
+  .btn.primary { background: var(--blue); border-color: var(--blue); color: #fff; }
+  .btn.danger { border-color: var(--red); color: var(--red); }
+  .btn:disabled { opacity: .5; cursor: default; }
+
+  /* hero */
+  .hero { position: relative; padding: 26px 0 8px; }
+  .hero .label { font-size: 15px; color: var(--muted); }
+  .balance { font-size: clamp(44px, 14vw, 68px); font-weight: 800; letter-spacing: -0.035em; line-height: 1; color: var(--blue); margin: 6px 0 10px; }
+  .balance small { font-size: 0.42em; font-weight: 600; letter-spacing: 0; margin-left: 6px; }
+  .delta { font-size: 17px; font-weight: 600; }
+  .delta.up { color: var(--green); } .delta.down { color: var(--red); }
+  .usd { color: var(--muted); font-size: 14px; margin-top: 2px; }
+  .stamp {
+    position: absolute; right: 2px; top: 22px; transform: rotate(-9deg);
+    border: 2.5px solid var(--blue); color: var(--blue); border-radius: 8px; padding: 4px 10px 3px;
+    font-weight: 800; font-size: 15px; line-height: 1.1; text-align: center; opacity: .78;
+    animation: stamp .5s cubic-bezier(.2,1.4,.4,1) both;
+  }
+  .stamp span { display: block; font-weight: 500; font-size: 11px; }
+  @keyframes stamp { from { transform: rotate(-9deg) scale(1.6); opacity: 0; } to { transform: rotate(-9deg) scale(1); opacity: .78; } }
+  @media (prefers-reduced-motion: reduce) { .stamp { animation: none; } }
+
+  .chart { margin: 14px -4px 4px; height: 120px; }
+  .chart svg { width: 100%; height: 100%; display: block; overflow: visible; }
+  .chart-note { font-size: 13px; color: var(--muted); display: flex; justify-content: space-between; }
+
+  /* sections */
+  section.view { display: none; }
+  section.view.active { display: block; }
+  h2 { font-size: 21px; font-weight: 700; letter-spacing: -0.015em; margin: 28px 0 10px; display: flex; align-items: baseline; gap: 8px; }
+  h2 .count { font-size: 15px; font-weight: 500; color: var(--muted); }
+  .sheet { background: var(--sheet); border: 1px solid var(--line); border-radius: 14px; }
+  .empty { padding: 22px 18px; color: var(--muted); font-size: 15px; }
+  .empty strong { color: var(--ink); display: block; font-size: 16px; margin-bottom: 2px; }
+
+  /* strategy picker + leaderboard */
+  .picker { display: flex; gap: 8px; overflow-x: auto; padding: 14px 0 2px; scrollbar-width: none; }
+  .picker::-webkit-scrollbar { display: none; }
+  .picker button { flex: none; border: 1.5px solid var(--line); background: var(--sheet); border-radius: 999px; padding: 6px 13px; font-size: 14px; font-weight: 600; color: var(--muted); }
+  .picker button[aria-pressed="true"] { border-color: var(--blue); background: var(--blue); color: #fff; }
+  .about { margin: 6px 0 0; font-size: 14px; color: var(--muted); }
+  .about strong { color: var(--ink); font-weight: 600; }
+  .lb { width: 100%; text-align: left; background: none; border: 0; border-bottom: 1px solid var(--line); padding: 14px 16px; display: grid; grid-template-columns: 1fr auto; gap: 2px 12px; }
+  .lb:last-child { border-bottom: 0; }
+  .lb .n { font-weight: 700; font-size: 16px; }
+  .lb .p { font-weight: 800; font-size: 18px; text-align: right; }
+  .lb .d { color: var(--muted); font-size: 13.5px; grid-column: 1 / -1; }
+  .lb.sel { background: var(--blue-soft); }
+  .lb.off .n, .lb.off .p { color: var(--muted); }
+  .rank { display: inline-block; min-width: 22px; color: var(--muted); font-weight: 600; }
+  .stag { display: inline-block; font-size: 12px; font-weight: 600; padding: 1px 7px; border-radius: 6px; background: #EEF0F3; color: var(--muted); margin-left: 6px; vertical-align: 2px; }
+  /* switches */
+  .switch-row { display: flex; gap: 14px; align-items: flex-start; }
+  .switch-row .txt { flex: 1; }
+  .switch { position: relative; flex: none; width: 50px; height: 30px; margin-top: 2px; }
+  .switch input { position: absolute; opacity: 0; width: 100%; height: 100%; margin: 0; cursor: pointer; }
+  .switch span { position: absolute; inset: 0; border-radius: 15px; background: var(--line); transition: background .15s; pointer-events: none; }
+  .switch span::after { content: ""; position: absolute; top: 3px; left: 3px; width: 24px; height: 24px; border-radius: 50%; background: #fff; box-shadow: 0 1px 2px rgba(26,31,54,.25); transition: transform .15s; }
+  .switch input:checked + span { background: var(--blue); }
+  .switch input:checked + span::after { transform: translateX(20px); }
+  .switch input:focus-visible + span { outline: 3px solid var(--blue); outline-offset: 2px; }
+  @media (prefers-reduced-motion: reduce) { .switch span, .switch span::after { transition: none; } }
+
+  /* positions */
+  .pos { padding: 16px 16px 14px; border-bottom: 1px solid var(--line); }
+  .pos:last-child { border-bottom: 0; }
+  .pos-top { display: flex; align-items: baseline; gap: 10px; }
+  .sym { font-weight: 700; font-size: 18px; }
+  .sym a, .row a { color: inherit; text-decoration: none; border-bottom: 1px dotted var(--muted); }
+  .mult { margin-left: auto; font-size: 26px; font-weight: 800; letter-spacing: -0.02em; }
+  .up { color: var(--green); } .down { color: var(--red); }
+  .pos-sub { display: flex; justify-content: space-between; color: var(--muted); font-size: 14px; margin-top: 2px; }
+  .track { position: relative; height: 8px; border-radius: 4px; margin: 16px 0 6px;
+    background: linear-gradient(90deg, var(--red-soft), #EEF0F3 30%, #EEF0F3 70%, var(--green-soft)); }
+  .track .entry { position: absolute; top: -4px; width: 2px; height: 16px; background: var(--muted); }
+  .track .dot { position: absolute; top: 50%; width: 16px; height: 16px; border-radius: 50%; transform: translate(-50%, -50%); background: var(--blue); border: 3px solid var(--sheet); box-shadow: 0 0 0 1.5px var(--blue); }
+  .track-labels { display: flex; justify-content: space-between; font-size: 12px; color: var(--muted); }
+  .pos-actions { display: flex; justify-content: flex-end; margin-top: 10px; }
+
+  /* stats */
+  .stats { display: grid; grid-template-columns: repeat(2, 1fr); gap: 0; }
+  .stat { padding: 14px 16px; border-bottom: 1px solid var(--line); }
+  .stat:nth-child(odd) { border-right: 1px solid var(--line); }
+  .stat:nth-last-child(-n+2) { border-bottom: 0; }
+  .stat .v { font-size: 22px; font-weight: 700; letter-spacing: -0.01em; }
+  .stat .k { font-size: 13px; color: var(--muted); }
+
+  /* lists */
+  .row { padding: 13px 16px; border-bottom: 1px solid var(--line); display: grid; grid-template-columns: 1fr auto; gap: 2px 12px; }
+  .row:last-child { border-bottom: 0; }
+  .row .t { font-weight: 600; }
+  .row .s { color: var(--muted); font-size: 14px; grid-column: 1 / -1; }
+  .row .r { text-align: right; font-weight: 600; }
+  .tag { display: inline-block; font-size: 12px; font-weight: 600; padding: 1px 8px; border-radius: 6px; margin-right: 6px; vertical-align: 1px; }
+  .tag.buy { background: var(--blue-soft); color: var(--blue); }
+  .tag.sell { background: #EEF0F3; color: var(--ink); }
+  .tag.wait { background: #EEF0F3; color: var(--muted); }
+  .tag.ok { background: var(--green-soft); color: var(--green); }
+  .tag.no { background: var(--red-soft); color: var(--red); }
+  .reasons { margin: 4px 0 0; padding-left: 18px; color: var(--muted); font-size: 14px; grid-column: 1 / -1; }
+  .coin { padding: 14px 16px 12px; border-bottom: 1px solid var(--line); }
+  .coin:last-child { border-bottom: 0; }
+  .coin-top { display: flex; align-items: baseline; gap: 10px; }
+  .coin-top .age { margin-left: auto; color: var(--muted); font-size: 13px; white-space: nowrap; }
+  .ready { font-size: 24px; font-weight: 800; letter-spacing: -0.02em; margin-left: 2px; }
+  .ready small { font-size: 13px; font-weight: 500; color: var(--muted); margin-left: 3px; letter-spacing: 0; }
+  .checks { display: grid; grid-template-columns: max-content 1fr max-content; gap: 7px 10px; align-items: center; margin-top: 10px; font-size: 13.5px; }
+  .checks .lbl { color: var(--muted); }
+  .checks .meter { height: 6px; border-radius: 3px; background: #EEF0F3; overflow: hidden; }
+  .checks .meter i { display: block; height: 100%; border-radius: 3px; background: var(--amber); }
+  .checks .ok .meter i { background: var(--green); }
+  .checks .bad .meter i { background: var(--red); }
+  .checks .val { text-align: right; font-variant-numeric: tabular-nums; }
+  .checks .ok .val { color: var(--green); }
+  .checks > div { display: contents; }
+  .coin-foot { margin-top: 8px; font-size: 13px; color: var(--muted); }
+  .dropped-note { font-size: 14px; color: var(--muted); margin: 10px 2px 0; }
+  .bars .bar { padding: 10px 16px; border-bottom: 1px solid var(--line); }
+  .bars .bar:last-child { border-bottom: 0; }
+  .bar-top { display: flex; justify-content: space-between; font-size: 15px; }
+  .bar-fill { height: 6px; border-radius: 3px; background: var(--blue); margin-top: 6px; }
+  details.log { margin-top: 12px; }
+  details.log summary { cursor: pointer; font-weight: 600; padding: 12px 16px; }
+  .log-lines { padding: 0 16px 14px; font-size: 13px; color: var(--muted); max-height: 320px; overflow: auto; }
+  .log-lines div { padding: 3px 0; border-top: 1px dashed var(--line); word-break: break-all; }
+  .log-lines .warning { color: var(--amber); }
+
+  /* settings */
+  .group { margin-bottom: 8px; }
+  .field { padding: 14px 16px; border-bottom: 1px solid var(--line); }
+  .field:last-child { border-bottom: 0; }
+  .field label { display: block; font-weight: 600; font-size: 15px; }
+  .field .help { color: var(--muted); font-size: 13px; margin: 2px 0 6px; }
+  .field input { width: 100%; font: inherit; font-size: 17px; padding: 9px 12px; border: 1.5px solid var(--line); border-radius: 10px; background: #fff; color: var(--ink); }
+  .field input:focus { border-color: var(--blue); outline: none; box-shadow: 0 0 0 3px var(--blue-soft); }
+  .save-bar { position: sticky; bottom: calc(var(--nav-h) + env(safe-area-inset-bottom) + 10px); display: flex; gap: 10px; margin-top: 16px; }
+  .save-bar .btn { flex: 1; padding: 12px; font-size: 16px; }
+  .danger-zone { margin-top: 28px; padding: 16px; }
+  .danger-zone p { margin: 0 0 12px; color: var(--muted); font-size: 14px; }
+
+  /* nav */
+  nav { position: fixed; left: 0; right: 0; bottom: 0; z-index: 6; background: var(--sheet); border-top: 1px solid var(--line); padding-bottom: env(safe-area-inset-bottom); }
+  nav .wrap { display: grid; grid-template-columns: repeat(4, 1fr); height: var(--nav-h); padding: 0; }
+  nav button { background: none; border: 0; font-size: 14px; font-weight: 600; color: var(--muted); display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; position: relative; }
+  nav button .ic { width: 22px; height: 22px; }
+  nav button[aria-current="page"] { color: var(--blue); }
+  nav button[aria-current="page"]::after { content: ""; position: absolute; top: 0; left: 28%; right: 28%; height: 3px; border-radius: 0 0 3px 3px; background: var(--blue); }
+  nav .badge { position: absolute; top: 8px; left: calc(50% + 8px); min-width: 18px; height: 18px; border-radius: 9px; background: var(--blue); color: #fff; font-size: 11px; line-height: 18px; padding: 0 5px; }
+
+  .banner { margin: 14px 0 0; padding: 12px 14px; border-radius: 12px; font-size: 15px; }
+  .banner.err { background: var(--red-soft); color: var(--red); }
+  .banner.warn { background: var(--amber-soft); color: var(--amber); }
+  .toast { position: fixed; left: 50%; bottom: calc(var(--nav-h) + env(safe-area-inset-bottom) + 16px); transform: translateX(-50%) translateY(20px); opacity: 0; background: var(--ink); color: #fff; padding: 10px 16px; border-radius: 10px; font-size: 15px; transition: .25s; pointer-events: none; z-index: 10; }
+  .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+  @media (prefers-reduced-motion: reduce) { .toast { transition: none; } }
+</style>
+</head>
+<body>
+<header>
+  <div class="wrap">
+    <div class="brand">Memebot</div>
+    <span id="feedChip" class="chip off">Connecting</span>
+    <button id="pauseBtn" class="btn" type="button">Pause</button>
+  </div>
+</header>
+
+<main class="wrap">
+  <div id="banner"></div>
+
+  <!-- HOME -->
+  <section class="view active" id="view-home">
+    <div class="picker" id="picker" role="group" aria-label="Show results for"></div>
+    <div class="hero">
+      <div class="label" id="heroLabel">Paper balance</div>
+      <div class="balance num" id="equity">–</div>
+      <div class="delta num" id="delta"></div>
+      <div class="usd num" id="usd"></div>
+      <div class="stamp" aria-hidden="true">Paper money<span>not real SOL</span></div>
+    </div>
+    <div class="chart" id="chart" role="img" aria-label="Balance over time"></div>
+    <div class="chart-note"><span id="chartFrom"></span><span>now</span></div>
+    <p class="about" id="about"></p>
+
+    <h2>Strategies compared</h2>
+    <div class="sheet" id="leaderboard"></div>
+
+    <h2>Open trades <span class="count num" id="posCount"></span></h2>
+    <div class="sheet" id="positions"></div>
+
+    <h2>How it's doing</h2>
+    <div class="sheet stats" id="stats"></div>
+  </section>
+
+  <!-- WATCHING -->
+  <section class="view" id="view-watch">
+    <h2>Coins being checked <span class="count num" id="watchCount"></span></h2>
+    <div class="sheet" id="watchlist"></div>
+    <p class="dropped-note num" id="droppedNote"></p>
+    <h2>Recently rejected</h2>
+    <div class="sheet" id="rejections"></div>
+  </section>
+
+  <!-- HISTORY -->
+  <section class="view" id="view-history">
+    <h2>Trades</h2>
+    <div class="sheet" id="trades"></div>
+    <h2>Why trades closed</h2>
+    <div class="sheet bars" id="exitReasons"></div>
+    <h2>Most common rejections</h2>
+    <div class="sheet bars" id="rejectReasons"></div>
+    <details class="log sheet">
+      <summary>Bot log</summary>
+      <div class="log-lines" id="log"></div>
+    </details>
+  </section>
+
+  <!-- SETTINGS -->
+  <section class="view" id="view-settings">
+    <h2>Updates</h2>
+    <div class="sheet field" id="updateBox">
+      <div class="switch-row"><div class="txt">
+        <label>Version <span class="num" id="verLocal">–</span></label>
+        <div class="help" id="verStatus">Checking…</div></div></div>
+      <div class="pos-actions" style="gap:10px">
+        <button class="btn" type="button" id="checkUpdBtn">Check now</button>
+        <button class="btn primary" type="button" id="installUpdBtn" hidden>Install update</button>
+      </div>
+    </div>
+    <form id="settingsForm" novalidate>
+      <div id="settingsFields"></div>
+      <div class="save-bar"><button class="btn primary" type="submit" id="saveBtn">Save settings</button></div>
+    </form>
+    <div class="sheet danger-zone">
+      <p>Start every strategy again from the starting balance. This clears all trades and history.</p>
+      <button class="btn danger" type="button" id="resetBtn">Reset paper accounts</button>
+    </div>
+  </section>
+</main>
+
+<nav aria-label="Main">
+  <div class="wrap">
+    <button type="button" data-view="home" aria-current="page">
+      <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 17l5-6 4 4 8-9"/><path d="M14 6h6v6"/></svg>Home</button>
+    <button type="button" data-view="watch">
+      <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></svg>Watching<span class="badge num" id="watchBadge" hidden></span></button>
+    <button type="button" data-view="history">
+      <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M4 12h16M4 18h10"/></svg>History</button>
+    <button type="button" data-view="settings">
+      <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/></svg>Settings</button>
+  </div>
+</nav>
+
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let state = null, view = "home", settingsLoaded = false, failures = 0, picked = "all";
+try { picked = localStorage.getItem("memebot.picked") || "all"; } catch (e) {}
+
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const sol = (v, d = 3) => (v == null ? "–" : Number(v).toFixed(d));
+const signed = (v, d = 3) => (v == null ? "–" : (v >= 0 ? "+" : "−") + Math.abs(v).toFixed(d));
+const pct = (v) => (v == null ? "–" : Math.round(v * 100) + "%");
+function ago(ts) {
+  const s = Math.max(0, Math.round(Date.now() / 1000 - ts));
+  if (s < 60) return s + "s ago";
+  if (s < 3600) return Math.floor(s / 60) + " min ago";
+  if (s < 86400) return Math.floor(s / 3600) + " h ago";
+  return Math.floor(s / 86400) + " d ago";
+}
+function inSec(ts) {
+  const s = Math.round(ts - Date.now() / 1000);
+  if (s <= 0) return "now";
+  if (s >= 3600) return `in ${(s / 3600).toFixed(1)} h`;
+  return s < 60 ? `in ${s}s` : `in ${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+}
+const short = (m) => m ? m.slice(0, 4) + "…" + m.slice(-4) : "";
+const dexLink = (mint, text) => `<a href="https://dexscreener.com/solana/${esc(mint)}" target="_blank" rel="noopener">${esc(text)}</a>`;
+
+function toast(msg) {
+  const t = $("toast"); t.textContent = msg; t.classList.add("show");
+  clearTimeout(toast.timer); toast.timer = setTimeout(() => t.classList.remove("show"), 2400);
+}
+async function api(path, body) {
+  const r = await fetch(path, body === undefined ? {} : { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.message || "Something went wrong");
+  return data;
+}
+
+/* ---------- navigation ---------- */
+document.querySelectorAll("nav button").forEach((b) => b.addEventListener("click", () => show(b.dataset.view)));
+function show(v) {
+  view = v;
+  document.querySelectorAll("nav button").forEach((b) => { if (b.dataset.view === v) b.setAttribute("aria-current", "page"); else b.removeAttribute("aria-current"); });
+  document.querySelectorAll("section.view").forEach((s) => s.classList.toggle("active", s.id === "view-" + v));
+  if (v === "settings" && !settingsLoaded) loadSettings();
+  window.scrollTo(0, 0);
+  if (state) render();
+}
+
+/* ---------- chart ---------- */
+function drawChart(points, start) {
+  const el = $("chart");
+  if (!points || points.length < 2) { el.innerHTML = ""; $("chartFrom").textContent = "The chart fills in as the bot runs"; return; }
+  const W = 500, H = 120, pad = 6;
+  const xs = points.map((p) => p[0]), ys = points.map((p) => p[1]).concat([start]);
+  const x0 = Math.min(...xs), x1 = Math.max(...xs);
+  let y0 = Math.min(...ys), y1 = Math.max(...ys);
+  if (y1 - y0 < 1e-6) { y0 -= 0.05; y1 += 0.05; }
+  const X = (x) => ((x - x0) / Math.max(1, x1 - x0)) * W;
+  const Y = (y) => pad + (1 - (y - y0) / (y1 - y0)) * (H - pad * 2);
+  const d = points.map((p, i) => (i ? "L" : "M") + X(p[0]).toFixed(1) + " " + Y(p[1]).toFixed(1)).join(" ");
+  const last = points[points.length - 1];
+  const color = last[1] >= start ? "var(--blue)" : "var(--red)";
+  el.innerHTML = `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
+      <line x1="0" x2="${W}" y1="${Y(start)}" y2="${Y(start)}" stroke="var(--muted)" stroke-width="1" stroke-dasharray="4 5" vector-effect="non-scaling-stroke"/>
+      <path d="${d}" fill="none" stroke="${color}" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke"/>
+    </svg>`;
+  $("chartFrom").textContent = ago(x0).replace(" ago", "") + " ago  (dashed line: starting balance)";
+}
+
+/* ---------- render ---------- */
+function render() {
+  const s = state;
+  // header
+  const chip = $("feedChip");
+  if (s.paused) { chip.className = "chip paused"; chip.textContent = "Buying paused"; }
+  else if (s.feed.connected) { chip.className = "chip"; chip.textContent = "Live"; }
+  else { chip.className = "chip off"; chip.textContent = "Reconnecting"; }
+  $("pauseBtn").textContent = s.paused ? "Resume" : "Pause";
+
+  $("banner").innerHTML = "";
+  const wb = $("watchBadge"); wb.hidden = !s.watch_total; wb.textContent = s.watch_total;
+
+  renderUpdate(s);
+  if (view === "home") renderHome(s);
+  if (view === "watch") renderWatch(s);
+  if (view === "history") renderHistory(s);
+}
+
+function combinedHistory(list) {
+  const hs = list.map((x) => x.equity_history).filter((h) => h.length);
+  if (!hs.length) return [];
+  const n = Math.min(...hs.map((h) => h.length));
+  const out = [];
+  for (let i = 0; i < n; i++) {
+    let sum = 0, ts = 0;
+    hs.forEach((h) => { const p = h[h.length - n + i]; sum += p[1]; ts = Math.max(ts, p[0]); });
+    out.push([ts, sum]);
+  }
+  return out;
+}
+const pnlPct = (x) => (x.start_sol ? (x.equity_sol - x.start_sol) / x.start_sol : 0);
+const nameOf = (id) => ((state && state.strategies.find((x) => x.id === id)) || {}).name || id;
+
+function renderHome(s) {
+  if (picked !== "all" && !s.strategies.some((x) => x.id === picked)) picked = "all";
+  const sel = picked === "all" ? null : s.strategies.find((x) => x.id === picked);
+  const shown = sel ? [sel] : s.strategies.filter((x) => x.enabled);
+
+  // picker
+  $("picker").innerHTML = [`<button type="button" data-pick="all" aria-pressed="${picked === "all"}">All strategies</button>`]
+    .concat(s.strategies.map((x) => `<button type="button" data-pick="${x.id}" aria-pressed="${picked === x.id}">${esc(x.name)}</button>`)).join("");
+
+  // hero
+  const eq = shown.reduce((a, x) => a + x.equity_sol, 0), start = shown.reduce((a, x) => a + x.start_sol, 0);
+  $("heroLabel").textContent = sel ? `${sel.name}${sel.enabled ? "" : " (switched off)"}` : `All ${shown.length} strategies together`;
+  $("equity").innerHTML = `${sol(eq)}<small>SOL</small>`;
+  const diff = eq - start, rel = start ? diff / start : 0;
+  const delta = $("delta");
+  delta.className = "delta num " + (diff >= 0 ? "up" : "down");
+  delta.textContent = `${signed(diff)} SOL (${signed(rel * 100, 1)}%) since start`;
+  $("usd").textContent = s.sol_usd ? `About $${(eq * s.sol_usd).toLocaleString(undefined, { maximumFractionDigits: 0 })} at today's SOL price` : "";
+  drawChart(sel ? sel.equity_history : combinedHistory(shown), start);
+  $("about").innerHTML = sel ? `<strong>How it trades:</strong> ${esc(sel.summary)}<br><strong>Evidence:</strong> ${esc(sel.evidence)}`
+    : `Each strategy has its own ${sol(s.strategies[0] ? s.strategies[0].start_sol : 5, 0)} SOL paper account. Costs of ${s.cost_pct}% per buy and per sell are included.`;
+
+  // leaderboard, best first
+  const ranked = s.strategies.slice().sort((a, b) => (b.enabled - a.enabled) || (pnlPct(b) - pnlPct(a)));
+  $("leaderboard").innerHTML = ranked.map((x, i) => {
+    const d = x.equity_sol - x.start_sol, st = x.stats;
+    const detail = !x.enabled ? "Switched off in Settings"
+      : `${st.closed} finished, ${st.closed ? pct(st.win_rate) + " won" : "no results yet"}${x.open ? `, ${x.open} open` : ""}${x.can_open || !x.blocked_reason ? "" : ". Paused: " + x.blocked_reason}`;
+    return `<button type="button" class="lb ${picked === x.id ? "sel" : ""} ${x.enabled ? "" : "off"}" data-pick="${x.id}">
+      <span class="n"><span class="rank num">${x.enabled ? i + 1 : "–"}</span>${esc(x.name)}</span>
+      <span class="p num ${d >= 0 ? "up" : "down"}">${signed(pnlPct(x) * 100, 1)}%</span>
+      <span class="d num">${detail}</span></button>`;
+  }).join("");
+
+  // positions
+  const pos = s.positions.filter((p) => !sel || p.strategy === sel.id);
+  const maxPos = shown.reduce((a, x) => a + x.max_positions, 0);
+  $("posCount").textContent = `${pos.length} of ${maxPos}`;
+  $("positions").innerHTML = pos.length ? pos.map((p) => {
+    const lo = p.stop, hi = p.next_tp || Math.max(p.multiple * 1.2, 2);
+    const posPct = Math.min(100, Math.max(0, ((p.multiple - lo) / (hi - lo)) * 100));
+    const entryPct = Math.min(100, Math.max(0, ((1 - lo) / (hi - lo)) * 100));
+    const cls = p.pnl_sol >= 0 ? "up" : "down";
+    return `<div class="pos">
+      <div class="pos-top"><span class="sym">${dexLink(p.mint, p.symbol)}</span>${sel ? "" : `<span class="stag">${esc(p.strategy_name)}</span>`}
+        <span class="mult num ${cls}">${p.multiple.toFixed(2)}x</span></div>
+      <div class="pos-sub num"><span>Bought ${ago(p.opened_at)} for ${sol(p.cost_sol)} SOL</span><span class="${cls}">${signed(p.pnl_sol)} SOL</span></div>
+      <div class="track" aria-hidden="true"><span class="entry" style="left:${entryPct}%"></span><span class="dot" style="left:${posPct}%"></span></div>
+      <div class="track-labels num"><span>Stop-loss ${lo.toFixed(2)}x</span><span>${p.next_tp ? "Take-profit " + p.next_tp + "x" : "All take-profits done"}</span></div>
+      <div class="pos-actions"><button class="btn" type="button" data-sell="${esc(p.mint)}" data-strategy="${esc(p.strategy)}" data-sym="${esc(p.symbol)}">Sell now</button></div>
+    </div>`;
+  }).join("") : `<div class="empty"><strong>No open trades</strong>A strategy only buys when a coin passes all of its checks and the safety check. Most coins don't.</div>`;
+
+  // stats
+  const st = sel ? sel.stats : s.stats;
+  const today = shown.reduce((a, x) => a + x.day_realized, 0);
+  const stat = (v, k, c = "") => `<div class="stat"><div class="v num ${c}">${v}</div><div class="k">${k}</div></div>`;
+  $("stats").innerHTML =
+    stat(st.closed ? pct(st.win_rate) : "–", "Win rate") +
+    stat(`${st.closed}`, "Trades finished") +
+    stat(st.avg_win == null ? "–" : signed(st.avg_win), "Average win (SOL)", "up") +
+    stat(st.avg_loss == null ? "–" : signed(st.avg_loss), "Average loss (SOL)", "down") +
+    stat(signed(st.total_pnl), "Total profit (SOL)", st.total_pnl >= 0 ? "up" : "down") +
+    stat(signed(today), "Today (SOL)", today >= 0 ? "up" : "down");
+}
+
+document.addEventListener("click", (e) => {
+  const b = e.target.closest("[data-pick]"); if (!b) return;
+  picked = b.dataset.pick;
+  try { localStorage.setItem("memebot.picked", picked); } catch (err) {}
+  if (state) render();
+  if (b.classList.contains("lb")) window.scrollTo({ top: 0, behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
+});
+
+function renderWatch(s) {
+  $("watchCount").textContent = s.watch_total || "";
+  $("watchlist").innerHTML = s.watchlist.length ? s.watchlist.map((w) => {
+    const name = w.symbol !== "?" ? w.symbol : short(w.mint);
+    const age = ago(w.graduated_at).replace(" ago", "") + " old";
+    if (!w.checks || !w.checks.length) {
+      const waiting = Date.now() / 1000 < w.ready_at;
+      return `<div class="coin"><div class="coin-top"><span class="sym">${dexLink(w.mint, name)}</span><span class="age num">${age}</span></div>
+        <div class="coin-foot"><span class="tag wait">${waiting ? "First check " + inSec(w.ready_at) : esc(w.status)}</span></div></div>`;
+    }
+    const passed = w.status.startsWith("Passed");
+    const color = passed ? "up" : w.ready < 50 ? "down" : "";
+    const rows = w.checks.map((c) => {
+      const cls = c.ok ? "ok" : c.pct < 50 ? "bad" : "";
+      const val = c.ok ? `${esc(c.have)} ✓` : `${esc(c.have)} of ${esc(c.need)}`;
+      return `<div class="${cls}"><span class="lbl">${esc(c.label)}</span><span class="meter"><i style="width:${Math.max(3, c.pct)}%"></i></span><span class="val">${val}</span></div>`;
+    }).join("");
+    const foot = passed ? `<span class="tag ok">${esc(w.status)}</span>`
+      : `Closest to: ${esc(w.best)}. Tracked until ${inSec(w.drop_at).replace("in ", "")} from now.`;
+    return `<div class="coin">
+      <div class="coin-top"><span class="sym">${dexLink(w.mint, name)}</span>
+        <span class="ready num ${color}">${w.ready}%<small>ready</small></span><span class="age num">${age}</span></div>
+      <div class="checks">${rows}</div>
+      <div class="coin-foot">${foot}</div></div>`;
+  }).join("") + (s.watch_total > s.watchlist.length ? `<div class="empty">Showing the ${s.watchlist.length} closest of ${s.watch_total} coins being tracked.</div>` : "")
+    : `<div class="empty"><strong>Waiting for new coins</strong>New coins usually show up every few minutes. Survivors are tracked for up to 24 hours.</div>`;
+  $("droppedNote").textContent = s.dead_dropped_today ? `${s.dead_dropped_today} dead or drained coin${s.dead_dropped_today === 1 ? "" : "s"} dropped today without waiting.` : "";
+
+  $("rejections").innerHTML = s.rejections.length ? s.rejections.map((r) => `
+    <div class="row"><span class="t">${dexLink(r.mint, r.symbol !== "?" ? r.symbol : short(r.mint))}</span><span class="r s" style="grid-column:auto">${ago(r.ts)}</span>
+      <ul class="reasons">${r.reasons.map((x) => `<li>${esc(x)}</li>`).join("")}</ul></div>`).join("")
+    : `<div class="empty">Nothing rejected yet. Coins that fail a safety check show up here with the reason.</div>`;
+}
+
+function bars(obj) {
+  const entries = Object.entries(obj);
+  if (!entries.length) return "";
+  const max = Math.max(...entries.map((e) => e[1]));
+  return entries.map(([k, n]) => `<div class="bar"><div class="bar-top"><span>${esc(k)}</span><span class="num">${n}</span></div><div class="bar-fill" style="width:${(n / max) * 100}%"></div></div>`).join("");
+}
+
+function renderHistory(s) {
+  $("trades").innerHTML = s.trades.length ? s.trades.map((t) => `
+    <div class="row"><span class="t"><span class="tag ${t.side}">${t.side === "buy" ? "Bought" : "Sold"}</span>${dexLink(t.mint, t.symbol)}<span class="stag">${esc(nameOf(t.strategy))}</span></span>
+      <span class="r num ${t.side === "sell" ? (t.pnl >= 0 ? "up" : "down") : ""}">${t.side === "sell" ? signed(t.pnl) + " SOL" : sol(t.sol) + " SOL"}</span>
+      <span class="s">${ago(t.ts)}${t.side === "sell" ? ", " + esc(t.reason) : ""}</span></div>`).join("")
+    : `<div class="empty"><strong>No trades yet</strong>Bought and sold coins appear here.</div>`;
+  $("exitReasons").innerHTML = bars(s.stats.exit_reasons) || `<div class="empty">Shows up after the first sale.</div>`;
+  const rej = {}; s.stats.rejections.forEach((r) => (rej[r.reasons.split("; ")[0]] = (rej[r.reasons.split("; ")[0]] || 0) + r.count));
+  $("rejectReasons").innerHTML = bars(rej) || `<div class="empty">Shows up after the first rejection.</div>`;
+  $("log").innerHTML = s.log.slice().reverse().map((l) => `<div class="${l.level}">${new Date(l.ts * 1000).toLocaleTimeString()} ${esc(l.text)}</div>`).join("");
+}
+
+/* ---------- updates ---------- */
+let restarting = false;
+function renderUpdate(s) {
+  const u = s.update; if (!u) return;
+  $("verLocal").textContent = u.local;
+  const when = u.last_check ? ` Last checked ${ago(u.last_check)}.` : "";
+  $("verStatus").textContent = u.status + "." + when + (u.auto ? " New versions install by themselves." : "");
+  $("installUpdBtn").hidden = !u.available;
+  if (u.available && !u.auto && view === "home") {
+    $("banner").innerHTML = `<div class="banner warn">Version ${esc(u.remote)} is ready. Install it from Settings.</div>`;
+  }
+}
+$("checkUpdBtn").addEventListener("click", async () => {
+  $("checkUpdBtn").disabled = true;
+  try { const r = await api("/api/update/check", {}); toast(r.message); poll(); } catch (e) { toast(e.message); }
+  $("checkUpdBtn").disabled = false;
+});
+$("installUpdBtn").addEventListener("click", async () => {
+  if (!confirm("Install the new version? The bot restarts and comes back in a few seconds. Your balances, trades and settings are kept.")) return;
+  $("installUpdBtn").disabled = true;
+  try {
+    const r = await api("/api/update/install", {});
+    restarting = true; toast("Installed. Restarting…");
+    $("banner").innerHTML = `<div class="banner warn">Restarting with the new version…</div>`;
+  } catch (e) { toast(e.message); }
+  $("installUpdBtn").disabled = false;
+});
+
+/* ---------- actions ---------- */
+$("pauseBtn").addEventListener("click", async () => {
+  try { const r = await api(state && state.paused ? "/api/resume" : "/api/pause", {}); toast(r.message); poll(); }
+  catch (e) { toast(e.message); }
+});
+document.addEventListener("click", async (e) => {
+  const b = e.target.closest("[data-sell]"); if (!b) return;
+  if (!confirm(`Sell all of ${b.dataset.sym} now?`)) return;
+  b.disabled = true; b.textContent = "Selling…";
+  try { const r = await api("/api/sell", { mint: b.dataset.sell, strategy: b.dataset.strategy }); toast(r.message); }
+  catch (err) { toast(err.message); b.disabled = false; b.textContent = "Sell now"; }
+  poll();
+});
+
+async function loadSettings() {
+  try {
+    const fields = await api("/api/settings");
+    const groups = {};
+    fields.forEach((f) => (groups[f.group] = groups[f.group] || []).push(f));
+    $("settingsFields").innerHTML = Object.entries(groups).map(([g, fs]) => `
+      <h2>${esc(g)}</h2><div class="sheet group">${fs.map((f) => f.type === "bool" ? `
+        <div class="field switch-row"><div class="txt"><label for="f-${f.key}">${esc(f.label)}</label>
+          ${f.help ? `<div class="help">${esc(f.help)}</div>` : ""}</div>
+          <span class="switch"><input type="checkbox" role="switch" id="f-${f.key}" name="${f.key}" ${f.value ? "checked" : ""}><span></span></span>
+        </div>` : `
+        <div class="field"><label for="f-${f.key}">${esc(f.label)}</label>
+          ${f.help ? `<div class="help">${esc(f.help)}</div>` : ""}
+          <input id="f-${f.key}" name="${f.key}" ${f.type === "number" ? 'inputmode="decimal"' : 'autocomplete="off" autocapitalize="off" spellcheck="false"'} value="${esc(f.value)}">
+        </div>`).join("")}</div>`).join("");
+    settingsLoaded = true;
+  } catch (e) { $("settingsFields").innerHTML = `<div class="banner err">Couldn't load settings. ${esc(e.message)}</div>`; }
+}
+$("settingsForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const data = {};
+  e.target.querySelectorAll("input[name]").forEach((i) => { data[i.name] = i.type === "checkbox" ? (i.checked ? "1" : "0") : i.value; });
+  $("saveBtn").disabled = true;
+  try { const r = await api("/api/settings", data); toast(r.message); }
+  catch (err) { toast(err.message); }
+  $("saveBtn").disabled = false;
+});
+$("resetBtn").addEventListener("click", async () => {
+  if (!confirm("Reset all paper accounts? All trades and history will be cleared.")) return;
+  try { const r = await api("/api/reset", {}); toast(r.message); poll(); } catch (e) { toast(e.message); }
+});
+
+/* ---------- polling ---------- */
+async function poll() {
+  try {
+    const fresh = await api("/api/state");
+    if (restarting && state && fresh.update && fresh.update.local !== state.update.local) { restarting = false; toast(`Updated to version ${fresh.update.local}`); settingsLoaded = false; if (view === "settings") loadSettings(); }
+    else if (restarting && state && fresh.started_at !== state.started_at) { restarting = false; }
+    state = fresh;
+    failures = 0;
+    render();
+  } catch (e) {
+    failures++;
+    if (restarting) { $("feedChip").className = "chip paused"; $("feedChip").textContent = "Restarting"; }
+    else if (failures >= 2) {
+      $("feedChip").className = "chip off"; $("feedChip").textContent = "Bot stopped";
+      $("banner").innerHTML = `<div class="banner err">Can't reach the bot. Open Termux and check that it's still running, or start it again with: memebot</div>`;
+    }
+  }
+}
+poll();
+setInterval(() => { if (!document.hidden) poll(); }, 3000);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) poll(); });
+</script>
+</body>
+</html>

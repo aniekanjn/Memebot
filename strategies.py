@@ -1,0 +1,78 @@
+"""The strategies the bot tests side by side. Each one gets its own paper account.
+
+Why these four (research, December 2026):
+- Fresh Pump.fun graduates usually peak ~8 minutes after migrating, then crash; buying them
+  lost money in every study found. Kept as a control so you can see it for yourself.
+- Market cap above ~$160k plus 5-minute momentum was the only signal in one study
+  (1,401 migrations, Sep 2026) that held up on held-out coins: +20% before -15% about 56%
+  of the time, above the 42.9% break-even before fees.
+- Bigger, older coins ($500k+ market cap, $50k+ liquidity) survive longer (about 36%
+  alive after 24 hours) but no study shows they are profitable to trade.
+- Entry hour: one small study (190 trades) found better results 14:00-18:00 UTC,
+  but it was not statistically significant.
+No strategy here has proven profits. The point is to measure them honestly.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field, replace
+
+from config import Settings
+
+
+@dataclass
+class StrategySpec:
+    id: str
+    name: str
+    summary: str
+    evidence: str
+    overrides: dict = field(default_factory=dict)
+
+    def settings(self, base: Settings) -> Settings:
+        return replace(base, **self.overrides)
+
+
+SURVIVOR = {
+    "min_age_min": 15, "max_age_min": 24 * 60,
+    "min_mcap_usd": 160_000, "min_liquidity_usd": 25_000,
+    "min_volume_m5_usd": 3_000, "min_buys_m5": 10, "min_buy_sell_ratio_m5": 1.0,
+    "min_change_m5_pct": 1.0, "max_price_change_h1_pct": 300,
+    "stop_loss_pct": 15, "take_profits": [(1.2, 1.0)], "time_stop_min": 60, "time_stop_min_gain_pct": 5,
+}
+
+STRATEGIES: list[StrategySpec] = [
+    StrategySpec(
+        id="graduate",
+        name="Fresh graduates",
+        summary="Buys coins 3–30 minutes after they leave Pump.fun. Uses the rules on the Settings page.",
+        evidence="Control. Studies found this loses money: most coins crash within minutes of graduating.",
+    ),
+    StrategySpec(
+        id="survivor",
+        name="Survivor momentum",
+        summary="Waits 15 minutes, then buys coins above $160k market cap that are rising. Sells at +20% or −15%.",
+        evidence="The one signal that held up on fresh test data in a 1,401-coin study. Not yet proven after fees.",
+        overrides=SURVIVOR,
+    ),
+    StrategySpec(
+        id="survivor_day",
+        name="Survivor momentum, daytime",
+        summary="Same as Survivor momentum, but only buys 15:00–21:00 Nigeria time (14:00–20:00 UTC).",
+        evidence="One small study found better results in US daytime hours. Not statistically proven.",
+        overrides={**SURVIVOR, "active_hours_utc": (14, 20)},
+    ),
+    StrategySpec(
+        id="runner",
+        name="Big runners",
+        summary="Buys coins at least 1 hour old with $500k+ market cap and $50k+ liquidity that are rising. Sells at +30% or −20%.",
+        evidence="Bigger coins live longer, but no study shows they are profitable to trade. Experimental.",
+        overrides={
+            "min_age_min": 60, "max_age_min": 24 * 60,
+            "min_mcap_usd": 500_000, "min_liquidity_usd": 50_000,
+            "min_volume_m5_usd": 5_000, "min_buys_m5": 15, "min_buy_sell_ratio_m5": 1.0,
+            "min_change_m5_pct": 1.0, "min_change_h1_pct": 0.0, "max_price_change_h1_pct": 300,
+            "stop_loss_pct": 20, "take_profits": [(1.3, 1.0)], "time_stop_min": 120, "time_stop_min_gain_pct": 5,
+        },
+    ),
+]
+
+BY_ID = {s.id: s for s in STRATEGIES}

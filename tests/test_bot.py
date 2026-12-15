@@ -1,0 +1,774 @@
+import asyncio
+import time
+import os
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import safety  # noqa: E402
+import strategy  # noqa: E402
+from config import Settings, _parse_take_profits  # noqa: E402
+from paper import PaperBroker  # noqa: E402
+
+
+def S(**kw):
+    s = Settings()
+    for k, v in kw.items():
+        setattr(s, k, v)
+    return s
+
+
+def clean_report():
+    return {
+        "mintAuthority": None,
+        "freezeAuthority": None,
+        "rugged": False,
+        "risks": [{"name": "Low amount of LP Providers", "level": "warn"}],
+        "markets": [{"pubkey": "POOL", "liquidityAAccount": "VAULT_A", "liquidityBAccount": "VAULT_B",
+                     "lp": {"lpLockedPct": 100}}],
+        "topHolders": [{"address": "VAULT_A", "pct": 40.0}] + [{"address": f"W{i}", "pct": 2.0} for i in range(12)],
+        "graphInsidersDetected": 0,
+    }
+
+
+def pair(price=0.000001, sol_usd=150, liq=50_000, vol=20_000, buys=80, sells=40, h1=50, socials=True, quote="SOL"):
+    return {
+        "baseToken": {"address": "MINT", "symbol": "TEST"},
+        "quoteToken": {"symbol": quote},
+        "priceNative": str(price),
+        "priceUsd": str(price * sol_usd),
+        "liquidity": {"usd": liq},
+        "volume": {"m5": vol},
+        "priceChange": {"h1": h1},
+        "txns": {"m5": {"buys": buys, "sells": sells}},
+        "info": {"socials": [{"type": "telegram"}] if socials else []},
+    }
+
+
+# ---------- safety ----------
+def test_clean_token_passes_and_pool_vault_is_excluded():
+    ok, reasons = safety.evaluate(clean_report(), S())
+    assert ok, reasons
+    assert abs(safety.top10_pct_excluding_pools(clean_report()) - 20.0) < 1e-9
+
+
+def test_each_red_flag_rejects():
+    cases = {
+        "mint authority": {"mintAuthority": "DEV"},
+        "freeze authority": {"freezeAuthority": "DEV"},
+        "rugged": {"rugged": True},
+        "danger": {"risks": [{"name": "Single holder ownership", "level": "danger"}]},
+        "LP locked": {"markets": [{"pubkey": "POOL", "lp": {"lpLockedPct": 0}}]},
+        "insider": {"graphInsidersDetected": 2},
+        "extension": {"token_extensions": {"transferFeeConfig": {"newerTransferFee": {"transferFeeBasisPoints": 500}}}},
+    }
+    for label, patch in cases.items():
+        r = clean_report()
+        r.update(patch)
+        ok, reasons = safety.evaluate(r, S())
+        assert not ok, label
+        assert any(label.split()[0].lower() in x.lower() for x in reasons), (label, reasons)
+
+
+def test_concentrated_holders_reject():
+    r = clean_report()
+    r["topHolders"] = [{"address": "WHALE", "pct": 35.0}]
+    ok, reasons = safety.evaluate(r, S())
+    assert not ok and "top 10" in reasons[0]
+
+
+def test_empty_report_rejects():
+    assert safety.evaluate({}, S())[0] is False
+
+
+# ---------- entry ----------
+def test_entry_filter():
+    assert strategy.evaluate_entry(pair(), S())[0]
+    assert not strategy.evaluate_entry(pair(liq=5_000), S())[0]
+    assert not strategy.evaluate_entry(pair(buys=30, sells=40), S())[0]
+    assert not strategy.evaluate_entry(pair(h1=900), S())[0]
+    assert strategy.pick_sol_pair([pair(quote="USDC")]) is None
+    assert strategy.pair_metrics(pair())["sol_usd"] == 150
+
+
+# ---------- exits ----------
+def make_pos(entry=1.0, liq=50_000):
+    return strategy.Position(mint="M", symbol="T", entry_price=entry, tokens=100, cost_sol=100,
+                             opened_at=0, entry_liquidity_usd=liq)
+
+
+def test_stop_loss():
+    acts = strategy.exit_actions(make_pos(), 0.64, 50_000, 10, S())
+    assert acts and acts[0][0] == 1.0 and "stop-loss" in acts[0][1]
+
+
+def test_take_profits_then_trailing_stop():
+    s = S()
+    pos = make_pos()
+    assert strategy.exit_actions(pos, 2.1, 50_000, 10, s) == [(0.5, "take-profit 2x")]
+    assert strategy.exit_actions(pos, 2.2, 50_000, 20, s) == []
+    acts = strategy.exit_actions(pos, 6.0, 50_000, 30, s)  # 5x level
+    assert acts == [(0.5, "take-profit 5x")]
+    acts = strategy.exit_actions(pos, 6.0 * 0.69, 50_000, 40, s)  # 31% off peak
+    assert acts[0][0] == 1.0 and "trailing" in acts[0][1]
+
+
+def test_gap_up_hits_several_levels():
+    acts = strategy.exit_actions(make_pos(), 11.0, 50_000, 10, S())
+    assert [a[1] for a in acts] == ["take-profit 2x", "take-profit 5x", "take-profit 10x"]
+
+
+def test_time_stop_and_rug_exit():
+    s = S()
+    assert "time stop" in strategy.exit_actions(make_pos(), 1.05, 50_000, s.time_stop_min * 60 + 1, s)[0][1]
+    assert strategy.exit_actions(make_pos(), 1.2, 50_000, s.time_stop_min * 60 + 1, s) == []
+    assert "liquidity" in strategy.exit_actions(make_pos(), 1.5, 10_000, 10, s)[0][1]
+
+
+# ---------- paper broker ----------
+def test_paper_round_trip_accounting():
+    s = S(starting_balance_sol=10, position_size_pct=10, sim_fee_pct=1.0)
+    b = PaperBroker(s)
+    pos = b.buy("M", "T", price_sol=0.001, sol_usd=150, liquidity_usd=1e12, now=0)
+    assert abs(b.balance_sol - 9.0) < 1e-9
+    assert pos.entry_price > 0.001  # fee included in break-even price
+    received, pnl = b.sell(pos, 1.0, 0.002, 150, 1e12)
+    # bought 0.99 SOL of tokens at 0.001, sold at 2x minus 1% fee
+    assert abs(received - 0.99 * 2 * 0.99) < 1e-6
+    assert abs(pnl - (received - 1.0)) < 1e-9
+    assert "M" not in b.positions and pos.closed
+    assert abs(b.balance_sol - (9.0 + received)) < 1e-9
+
+
+def test_partial_sells_keep_cost_basis_consistent():
+    b = PaperBroker(S(starting_balance_sol=10, position_size_pct=10, sim_fee_pct=0))
+    pos = b.buy("M", "T", 0.001, 150, 1e12, now=0)
+    b.sell(pos, 0.5, 0.001, 150, 1e12)
+    assert abs(pos.cost_sol - 0.5) < 1e-6 and not pos.closed
+    _, pnl = b.sell(pos, 1.0, 0.001, 150, 1e12)
+    assert abs(pnl) < 1e-6 and pos.closed
+
+
+def test_price_impact_makes_small_pools_expensive():
+    b = PaperBroker(S(starting_balance_sol=100, position_size_pct=10, sim_fee_pct=0))
+    big = b.buy("A", "A", 0.001, 150, 1_000_000, now=0)
+    small = b.buy("B", "B", 0.001, 150, 20_000, now=0)
+    assert small.entry_price > big.entry_price * 1.1
+
+
+def test_limits():
+    b = PaperBroker(S(starting_balance_sol=10, max_open_positions=1, daily_loss_limit_pct=5, sim_fee_pct=0))
+    pos = b.buy("A", "A", 0.001, 150, 1e12, now=0)
+    assert b.can_open() == (False, "max open positions reached")
+    b.sell(pos, 1.0, 0.0001, 150, 1e12)  # lose ~0.18 SOL of the 0.2 position
+    b.day_realized = -0.6
+    ok, why = b.can_open()
+    assert not ok and "daily loss" in why
+
+
+def test_parse_take_profits():
+    assert _parse_take_profits("5:25, 2:50") == [(2.0, 0.5), (5.0, 0.25)]
+
+
+# ---------- full simulated run ----------
+def test_full_bot_cycle_with_fake_market(monkeypatch):
+    import bot as botmod
+
+    prices = iter([0.000001] * 2 + [0.0000021] * 2 + [0.0000012] * 50)
+
+    class FakeDex:
+        def __init__(self, *_):
+            pass
+
+        async def pairs(self, mints):
+            p = next(prices, 0.0000012)
+            out = {}
+            for m in mints:
+                pr = pair(price=p)
+                pr["baseToken"]["address"] = m
+                out[m] = [pr]
+            return out
+
+    class FakeRug:
+        def __init__(self, *_):
+            pass
+
+        async def report(self, mint):
+            r = clean_report()
+            if mint == "SCAM":
+                r["freezeAuthority"] = "DEV"
+            return r
+
+    async def fake_graduations():
+        yield {"mint": "GOOD"}
+        yield {"mint": "SCAM"}
+        while True:
+            await asyncio.sleep(3600)
+            yield {}
+
+    monkeypatch.setattr(botmod, "DexScreener", FakeDex)
+    monkeypatch.setattr(botmod, "RugCheck", FakeRug)
+    monkeypatch.setattr(botmod, "graduations", fake_graduations)
+
+    db = tempfile.mktemp(suffix=".db")
+    s = S(watch_delay_sec=0, recheck_every_sec=0.01, price_poll_sec=0.01, db_path=db, sim_fee_pct=1.0)
+
+    async def run():
+        b = botmod.Bot(s, session=None)
+        tasks = [asyncio.create_task(c) for c in (b.listen(), b.scan(), b.manage())]
+        await asyncio.sleep(0.5)
+        for t in tasks:
+            t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        return b
+
+    b = asyncio.run(run())
+    rows = b.store.db.execute("SELECT mint, side, reason FROM trades ORDER BY rowid").fetchall()
+    mints = {r[0] for r in rows}
+    assert "SCAM" not in mints, "token with freeze authority must never be bought"
+    assert rows[0][:2] == ("GOOD", "buy")
+    assert any(r[1] == "sell" and "take-profit 2x" in r[2] for r in rows), rows
+    assert any(r[1] == "sell" and "trailing" in r[2] for r in rows), rows
+    assert not b.broker.positions
+    assert b.broker.balance_sol > s.starting_balance_sol  # took profit on half at 2x
+    rejected = b.store.db.execute("SELECT reasons FROM checks WHERE mint='SCAM' AND passed=0").fetchone()
+    assert "freeze authority" in rejected[0]
+
+    import report
+    report.main(db)
+
+
+# ---------- standard-library networking ----------
+def test_websocket_client_against_local_server():
+    import pytest
+    websockets = pytest.importorskip("websockets")
+    import json as _json
+    from sources import graduations
+
+    big = "x" * 70000  # exercises the 64-bit length path
+
+    async def handler(ws):
+        sub = _json.loads(await ws.recv())
+        assert sub == {"method": "subscribeMigration"}
+        await ws.ping()
+        await ws.send(_json.dumps({"txType": "migrate", "mint": "MINT1", "pad": "y" * 300}))
+        await ws.send("not json")
+        await ws.send(_json.dumps({"message": "ok"}))
+        await ws.send(_json.dumps({"mint": "MINT2", "pad": big}))
+        await asyncio.sleep(1)
+
+    async def run():
+        async with websockets.serve(handler, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            got = []
+            gen = graduations(f"ws://127.0.0.1:{port}/api/data")
+            async for ev in gen:
+                got.append(ev["mint"])
+                if len(got) == 2:
+                    break
+            await gen.aclose()
+            return got
+
+    assert asyncio.run(asyncio.wait_for(run(), 10)) == ["MINT1", "MINT2"]
+
+
+def test_get_json_against_local_http_server():
+    import http.server
+    import threading
+    from net import get_json, post_json
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            code = 429 if "limited" in self.path else 200
+            self.send_response(code)
+            self.end_headers()
+            self.wfile.write(b'[{"ok": 1}]')
+
+        def do_POST(self):
+            n = int(self.headers["Content-Length"])
+            body = self.rfile.read(n)
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+    assert asyncio.run(get_json(base + "/x")) == (200, [{"ok": 1}])
+    assert asyncio.run(get_json(base + "/limited"))[0] == 429
+    assert asyncio.run(post_json(base + "/p", {"a": 1})) == (200, {"a": 1})
+    assert asyncio.run(get_json("http://127.0.0.1:1/nothing", timeout=2))[0] == 0
+    srv.shutdown()
+
+
+def test_quiet_feed_does_not_disconnect():
+    """A healthy but quiet connection (no messages, but pongs) must stay open."""
+    import pytest
+    websockets = pytest.importorskip("websockets")
+    import json as _json
+    from sources import graduations
+
+    connections = []
+
+    async def handler(ws):
+        connections.append(1)
+        await ws.recv()
+        await asyncio.sleep(2.0)  # silent for 2s, far longer than the 0.6s idle timeout
+        await ws.send(_json.dumps({"mint": "LATE"}))
+        await asyncio.sleep(1)
+
+    async def run():
+        async with websockets.serve(handler, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            gen = graduations(f"ws://127.0.0.1:{port}/", idle_timeout=0.6, ping_every=0.2)
+            ev = await gen.__anext__()
+            await gen.aclose()
+            return ev["mint"]
+
+    assert asyncio.run(asyncio.wait_for(run(), 10)) == "LATE"
+    assert len(connections) == 1, "should not have reconnected"
+
+
+def test_dead_server_triggers_reconnect():
+    """A server that stops answering pings must be detected and reconnected."""
+    import socket
+    import threading
+    from net import WebSocket, WebSocketClosed
+
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen()
+    port = srv.getsockname()[1]
+
+    def serve():
+        c, _ = srv.accept()
+        c.recv(4096)
+        c.sendall(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+        threading.Event().wait(5)  # then go silent: never answer pings
+
+    threading.Thread(target=serve, daemon=True).start()
+
+    async def run():
+        ws = await WebSocket.connect(f"ws://127.0.0.1:{port}/")
+        try:
+            async for _ in ws.messages(idle_timeout=0.5, ping_every=0.1):
+                pass
+        except WebSocketClosed as e:
+            return str(e)
+
+    assert "no data" in asyncio.run(asyncio.wait_for(run(), 5))
+
+
+# ---------- the app ----------
+def test_app_api(monkeypatch, tmp_path):
+    import bot as botmod
+    from net import get_json, post_json
+    from server import App
+
+    class FakeDex:
+        def __init__(self, *_):
+            pass
+
+        async def pairs(self, mints):
+            return {m: [dict(pair(price=0.000002), baseToken={"address": m, "symbol": "TEST"})] for m in mints}
+
+    monkeypatch.setattr(botmod, "DexScreener", FakeDex)
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".env").write_text("MODE=paper\nSTOP_LOSS_PCT=35\n")
+    s = S(db_path=str(tmp_path / "t.db"))
+
+    async def run():
+        b = botmod.Bot(s)
+        app = App(b, port=0, env_path=str(tmp_path / ".env"))
+        await app.start()
+        base = f"http://127.0.0.1:{app.port}"
+
+        status, state = await get_json(base + "/api/state")
+        g = next(x for x in state["strategies"] if x["id"] == "graduate")
+        assert status == 200 and g["balance_sol"] == s.starting_balance_sol and state["positions"] == []
+        assert len(state["strategies"]) == 4
+
+        # pause / resume
+        assert (await post_json(base + "/api/pause", {}))[0] == 200 and b.paused
+        assert (await post_json(base + "/api/resume", {}))[0] == 200 and not b.paused
+
+        # settings: good and bad values
+        status, fields = await get_json(base + "/api/settings")
+        assert any(f["key"] == "TAKE_PROFITS" and f["value"] == "2:50,5:50,10:50" for f in fields)
+        status, r = await post_json(base + "/api/settings", {"STOP_LOSS_PCT": "40", "TAKE_PROFITS": "3:50,6:100"})
+        assert status == 200 and b.s.stop_loss_pct == 40 and b.s.take_profits == [(3.0, 0.5), (6.0, 1.0)]
+        env = (tmp_path / ".env").read_text()
+        assert "STOP_LOSS_PCT=40" in env and "TAKE_PROFITS=3:50,6:100" in env and "MODE=paper" in env
+        status, r = await post_json(base + "/api/settings", {"STOP_LOSS_PCT": "abc"})
+        assert status == 400 and "Stop-loss" in r["message"] and b.s.stop_loss_pct == 40
+
+        # manual sell of an open position
+        b.broker.buy("MINTX", "TEST", 0.000001, 150, 1e9, now=0)
+        status, state = await get_json(base + "/api/state")
+        assert len(state["positions"]) == 1
+        status, r = await post_json(base + "/api/sell", {"mint": "MINTX"})
+        assert status == 200 and not b.broker.positions and b.broker.balance_sol > s.starting_balance_sol
+        status, state = await get_json(base + "/api/state")
+        assert state["trades"][0]["side"] == "sell" and state["trades"][0]["reason"] == "sold by you"
+        assert state["trades"][0]["strategy"] == "graduate"
+        assert (await post_json(base + "/api/sell", {"mint": "MINTX"}))[0] == 400
+
+        # state survives a restart
+        b2 = botmod.Bot(s)
+        assert abs(b2.broker.balance_sol - b.broker.balance_sol) < 1e-9
+
+        # reset
+        assert (await post_json(base + "/api/reset", {}))[0] == 200
+        status, state = await get_json(base + "/api/state")
+        assert all(x["balance_sol"] == s.starting_balance_sol for x in state["strategies"]) and state["trades"] == []
+
+        # static files and unknown routes
+        import urllib.request
+        html = await asyncio.to_thread(lambda: urllib.request.urlopen(base + "/").read())
+        assert b"Memebot" in html
+        assert (await get_json(base + "/nope"))[0] == 404
+        app.server.close()
+
+    asyncio.run(run())
+
+
+# ---------- dead coins and readiness ----------
+def test_dead_coin_detection():
+    s = S()
+    assert strategy.is_dead(pair(liq=1), s).startswith("pool emptied")
+    assert strategy.is_dead(pair(liq=50_000, buys=0, sells=0), s) == "no trades in the last 5 minutes"
+    assert strategy.is_dead(pair(liq=17_000, buys=5, sells=3), s) is None
+
+
+def test_readiness_scores():
+    s = S()
+    checks = strategy.entry_checks(pair(liq=17_687, vol=20_000, buys=80, sells=40, h1=50), s)
+    by = {c["name"]: c for c in checks}
+    assert by["liquidity"]["pct"] == 88 and not by["liquidity"]["ok"]
+    assert by["volume"]["ok"] and by["buys"]["ok"] and by["ratio"]["ok"] and by["rise"]["ok"]
+    assert strategy.readiness(checks) == round((88 + 400) / 5)
+    hot = {c["name"]: c for c in strategy.entry_checks(pair(h1=3513), s)}["rise"]
+    assert not hot["ok"] and hot["pct"] == round(300 / 3513 * 100)
+    assert strategy.readiness(strategy.entry_checks(pair(), s)) == 100
+
+
+def test_scan_drops_dead_and_scores_live(monkeypatch, tmp_path):
+    import bot as botmod
+
+    class FakeDex:
+        def __init__(self, *_):
+            pass
+
+        async def pairs(self, mints):
+            out = {}
+            for m in mints:
+                p = {"DEAD": pair(liq=1), "QUIET": pair(buys=0, sells=0), "CLOSE": pair(liq=17_687)}[m]
+                p["baseToken"] = {"address": m, "symbol": m}
+                out[m] = [p]
+            return out
+
+    monkeypatch.setattr(botmod, "DexScreener", FakeDex)
+    b = botmod.Bot(S(db_path=str(tmp_path / "d.db"), watch_delay_sec=0))
+    for m in ("DEAD", "QUIET", "CLOSE"):
+        b.watchlist[m] = botmod.Watched(mint=m, graduated_at=time.time() - 10)
+    asyncio.run(b.scan_once())
+    assert set(b.watchlist) == {"CLOSE"}
+    assert b.dead_dropped == 2
+    snap = b.snapshot()
+    w = snap["watchlist"][0]
+    assert w["ready"] == 98 and w["checks"][0]["have"] == "$17.7k" and snap["dead_dropped_today"] == 2
+
+
+def test_pumpfun_token2022_with_null_extensions_passes():
+    """Real RugCheck shape for a Pump.fun coin: extension fields present but null = OFF."""
+    r = clean_report()
+    r["token_extensions"] = {
+        "nonTransferable": False, "transferFeeConfig": None, "permanentDelegate": None,
+        "metadataPointer": {"metadataAddress": "MINT"}, "mintCloseAuthority": None, "transferHook": None,
+    }
+    ok, reasons = safety.evaluate(r, S())
+    assert ok, reasons
+
+
+def test_really_active_extensions_reject():
+    cases = [
+        {"transferFeeConfig": {"transferFeeConfigAuthority": None,
+                               "newerTransferFee": {"epoch": 800, "maximumFee": 0, "transferFeeBasisPoints": 300}}},
+        {"transferFeeConfig": {"transferFeeConfigAuthority": "DEV",
+                               "newerTransferFee": {"epoch": 800, "maximumFee": 0, "transferFeeBasisPoints": 0}}},
+        {"permanentDelegate": {"delegate": "DEV"}},
+        {"transferHook": {"authority": "DEV", "programId": "HOOK"}},
+        {"nonTransferable": True},
+        {"defaultAccountState": {"state": "frozen"}},
+    ]
+    for ext in cases:
+        r = clean_report()
+        r["token_extensions"] = ext
+        ok, reasons = safety.evaluate(r, S())
+        assert not ok and "extension" in reasons[0], ext
+    # a zero-fee config with no authority is harmless
+    r = clean_report()
+    r["token_extensions"] = {"transferFeeConfig": {"transferFeeConfigAuthority": None,
+                             "newerTransferFee": {"epoch": 800, "maximumFee": 0, "transferFeeBasisPoints": 0}}}
+    assert safety.evaluate(r, S())[0]
+
+
+
+# ---------- strategy lab ----------
+def _pair_full(price=0.000001, mcap=200_000, m5=3.0, h1=20, liq=40_000, vol=8_000, buys=30, sells=20):
+    p = pair(price=price, liq=liq, vol=vol, buys=buys, sells=sells, h1=h1)
+    p["marketCap"] = mcap
+    p["priceChange"]["m5"] = m5
+    return p
+
+
+def test_survivor_rules():
+    from strategies import BY_ID
+    base = S()
+    sv = BY_ID["survivor"].settings(base)
+    noon = 1797336000  # 2026-12-15 12:00 UTC
+    assert strategy.evaluate_entry(_pair_full(), sv, age_sec=20 * 60, now=noon)[0]
+    ok, _, why = strategy.evaluate_entry(_pair_full(), sv, age_sec=5 * 60, now=noon)
+    assert not ok and "too new" in why[0]
+    ok, _, why = strategy.evaluate_entry(_pair_full(mcap=90_000), sv, age_sec=20 * 60, now=noon)
+    assert not ok and any("market cap" in r for r in why)
+    ok, _, why = strategy.evaluate_entry(_pair_full(m5=-2), sv, age_sec=20 * 60, now=noon)
+    assert not ok and any("not rising" in r for r in why)
+    # daytime variant: 12:00 UTC is outside 14-20, 15:00 UTC is inside
+    day = BY_ID["survivor_day"].settings(base)
+    assert not strategy.evaluate_entry(_pair_full(), day, age_sec=20 * 60, now=noon)[0]
+    assert strategy.evaluate_entry(_pair_full(), day, age_sec=20 * 60, now=noon + 3 * 3600)[0]
+    # exits: sell everything at +20%, stop at -15%
+    pos = make_pos()
+    assert strategy.exit_actions(pos, 1.21, 50_000, 10, sv) == [(1.0, "take-profit 1.2x")]
+    assert "stop-loss" in strategy.exit_actions(make_pos(), 0.84, 50_000, 10, sv)[0][1]
+    # base settings are not changed by a strategy
+    assert base.min_mcap_usd == 0 and base.stop_loss_pct == 35
+
+
+def test_strategies_trade_separately(monkeypatch, tmp_path):
+    import bot as botmod
+
+    class FakeDex:
+        def __init__(self, *_):
+            pass
+
+        async def pairs(self, mints):
+            out = {}
+            for m in mints:
+                p = _pair_full(mcap=250_000, liq=40_000)
+                p["baseToken"] = {"address": m, "symbol": m}
+                out[m] = [p]
+            return out
+
+    class FakeRug:
+        def __init__(self, *_):
+            pass
+
+        async def report(self, mint):
+            return clean_report()
+
+    monkeypatch.setattr(botmod, "DexScreener", FakeDex)
+    monkeypatch.setattr(botmod, "RugCheck", FakeRug)
+    s = S(db_path=str(tmp_path / "lab.db"))
+    s.strategy_enabled = {"survivor_day": False}
+    b = botmod.Bot(s)
+    now = time.time()
+    b.watchlist["NEW"] = botmod.Watched(mint="NEW", graduated_at=now - 5 * 60)     # fresh: graduate only
+    b.watchlist["OLD"] = botmod.Watched(mint="OLD", graduated_at=now - 40 * 60)    # 40 min: survivor only
+    asyncio.run(b.scan_once())
+    held = {sid: set(r.broker.positions) for sid, r in b.runners.items()}
+    assert held["graduate"] == {"NEW"}
+    assert held["survivor"] == {"OLD"}
+    assert held["survivor_day"] == set() and held["runner"] == set()
+    # each account paid for its own trade
+    assert b.runners["graduate"].broker.balance_sol < s.starting_balance_sol
+    assert b.runners["runner"].broker.balance_sol == s.starting_balance_sol
+    rows = b.store.db.execute("SELECT mint, strategy FROM trades").fetchall()
+    assert set(rows) == {("NEW", "graduate"), ("OLD", "survivor")}
+    # a second scan does not buy the same coin twice
+    for w in b.watchlist.values():
+        w.next_check = 0
+    asyncio.run(b.scan_once())
+    assert b.store.db.execute("SELECT COUNT(*) FROM trades").fetchone()[0] == 2
+    # snapshot and per-strategy stats
+    snap = b.snapshot()
+    assert {p["strategy"] for p in snap["positions"]} == {"graduate", "survivor"}
+    st = {x["id"]: x for x in snap["strategies"]}
+    assert st["survivor"]["open"] == 1 and st["survivor_day"]["enabled"] is False
+    # state survives a restart, per strategy
+    b2 = botmod.Bot(s)
+    assert set(b2.runners["survivor"].broker.positions) == {"OLD"}
+
+
+def test_old_single_account_state_is_kept(tmp_path):
+    import json
+    import bot as botmod
+    s = S(db_path=str(tmp_path / "old.db"))
+    (tmp_path / "old_state.json").write_text(json.dumps({"balance_sol": 4.2, "positions": [], "traded": ["X"]}))
+    b = botmod.Bot(s)
+    assert b.runners["graduate"].broker.balance_sol == 4.2
+    assert b.runners["survivor"].broker.balance_sol == s.starting_balance_sol
+
+
+def test_realistic_costs_default():
+    assert Settings().sim_fee_pct == 2.0
+
+
+def test_strategy_toggles_via_settings(tmp_path):
+    import bot as botmod
+    from server import App
+    s = S(db_path=str(tmp_path / "t.db"))
+    b = botmod.Bot(s)
+    app = App(b, env_path=str(tmp_path / ".env"))
+    ok, _ = app.apply_settings({"STRATEGY_GRADUATE": "0"})
+    assert ok and not b.runners["graduate"].enabled
+    assert "STRATEGY_GRADUATE=0" in (tmp_path / ".env").read_text()
+    ok, msg = app.apply_settings({k: "0" for k in ("STRATEGY_GRADUATE", "STRATEGY_SURVIVOR", "STRATEGY_SURVIVOR_DAY", "STRATEGY_RUNNER")})
+    assert not ok and "at least one" in msg
+    fields = app.settings_payload()
+    assert fields[0]["type"] == "bool" and fields[0]["value"] is False
+
+
+def test_watchlist_survives_restart(tmp_path):
+    import bot as botmod
+    s = S(db_path=str(tmp_path / "w.db"))
+    b = botmod.Bot(s)
+    now = time.time()
+    b.watchlist["KEEP"] = botmod.Watched(mint="KEEP", graduated_at=now - 3600, symbol="KEEP", ready=80,
+                                         checks=[{"name": "liquidity", "pct": 80}], next_check=now + 500)
+    b.watchlist["EXPIRED"] = botmod.Watched(mint="EXPIRED", graduated_at=now - 30 * 3600)
+    b.watchlist["BAD"] = botmod.Watched(mint="BAD", graduated_at=now - 60, rejected=True)
+    b.rejections.appendleft({"ts": now, "mint": "BAD", "symbol": "BAD", "reasons": ["freeze authority still active"]})
+    b.dead_dropped = 7
+    b.save_state()
+    b2 = botmod.Bot(s)
+    assert set(b2.watchlist) == {"KEEP"}
+    w = b2.watchlist["KEEP"]
+    assert w.symbol == "KEEP" and w.ready == 80 and w.next_check == 0.0
+    assert b2.rejections[0]["mint"] == "BAD" and b2.dead_dropped == 7
+
+
+def test_state_saved_when_stopped(monkeypatch, tmp_path):
+    import bot as botmod
+
+    async def never():
+        await asyncio.sleep(3600)
+
+    s = S(db_path=str(tmp_path / "stop.db"))
+    b = botmod.Bot(s)
+    b.watchlist["X"] = botmod.Watched(mint="X", graduated_at=time.time())
+    for name in ("listen", "scan", "manage", "status"):
+        monkeypatch.setattr(b, name, never)
+
+    async def run():
+        task = asyncio.create_task(b.run(port=0))
+        await asyncio.sleep(0.3)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(run())
+    assert set(botmod.Bot(s).watchlist) == {"X"}
+
+
+# ---------- self-updater ----------
+def _zip_of(files: dict) -> bytes:
+    import io
+    import zipfile
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        for name, content in files.items():
+            z.writestr("memebot-main/" + name, content)
+    return buf.getvalue()
+
+
+def test_versions():
+    from updater import is_newer
+    assert is_newer("2026.12.15.2", "2026.12.15.1")
+    assert is_newer("2026.12.16.1", "2026.12.15.9")
+    assert not is_newer("2026.12.15.1", "2026.12.15.1")
+    assert not is_newer("2026.12.14.9", "2026.12.15.1")
+
+
+def test_install_keeps_user_files(tmp_path):
+    from updater import install_from_zip
+    (tmp_path / "bot.py").write_text("print('old')\n")
+    (tmp_path / "VERSION").write_text("1.0\n")
+    (tmp_path / ".env").write_text("STOP_LOSS_PCT=40\n")
+    (tmp_path / "memebot.db").write_text("trades")
+    (tmp_path / "memebot_state.json").write_text("{}")
+    data = _zip_of({"bot.py": "print('new')\n", "VERSION": "2.0\n", "ui/index.html": "<html>new</html>",
+                    ".env": "STOP_LOSS_PCT=99\n", "memebot.db": "EVIL"})
+    assert install_from_zip(data, str(tmp_path)) == "2.0"
+    assert (tmp_path / "bot.py").read_text() == "print('new')\n"
+    assert (tmp_path / "ui" / "index.html").read_text() == "<html>new</html>"
+    assert (tmp_path / ".env").read_text() == "STOP_LOSS_PCT=40\n"
+    assert (tmp_path / "memebot.db").read_text() == "trades"
+    assert (tmp_path / "memebot_state.json").read_text() == "{}"
+    assert (tmp_path / ".backup" / "bot.py").read_text() == "print('old')\n"
+
+
+def test_broken_update_changes_nothing(tmp_path):
+    import pytest
+    from updater import install_from_zip
+    (tmp_path / "bot.py").write_text("print('old')\n")
+    with pytest.raises(Exception):
+        install_from_zip(_zip_of({"bot.py": "def broken(:\n", "VERSION": "2.0"}), str(tmp_path))
+    assert (tmp_path / "bot.py").read_text() == "print('old')\n"
+    with pytest.raises(ValueError):
+        install_from_zip(_zip_of({"readme.txt": "no bot here"}), str(tmp_path))
+
+
+def test_updater_check_and_install(monkeypatch, tmp_path):
+    import updater as up
+    monkeypatch.setattr(up, "read_version", lambda folder=None: "1.0" if folder is None or folder == up.HERE else open(os.path.join(folder, "VERSION")).read().strip())
+    calls = []
+
+    async def fake_get_bytes(url, timeout=30):
+        calls.append(url)
+        if "raw.githubusercontent.com" in url:
+            return 200, b"2.0\n"
+        return 200, _zip_of({"bot.py": "print('new')\n", "VERSION": "2.0\n"})
+
+    monkeypatch.setattr(up, "get_bytes", fake_get_bytes)
+    monkeypatch.setattr(up, "HERE", str(tmp_path))
+    (tmp_path / "bot.py").write_text("print('old')\n")
+    u = up.Updater("aniekanjn/memebot")
+    u.local = "1.0"
+    assert asyncio.run(u.check()) and u.available and "2.0" in u.status
+    # install into the temp folder
+    orig = up.install_from_zip
+    monkeypatch.setattr(up, "install_from_zip", lambda data, target=str(tmp_path): orig(data, target))
+    ok, msg = asyncio.run(u.install())
+    assert ok and "2.0" in msg and (tmp_path / "bot.py").read_text() == "print('new')\n"
+    assert any("codeload.github.com/aniekanjn/memebot/zip/refs/heads/main" in c for c in calls)
+    # no update when versions match
+    u.local = "2.0"
+    assert not asyncio.run(u.check()) and u.status == "Up to date"
+
+
+def test_auto_update_switch(tmp_path):
+    import bot as botmod
+    from server import App
+    b = botmod.Bot(S(db_path=str(tmp_path / "u.db")))
+    app = App(b, env_path=str(tmp_path / ".env"))
+    ok, _ = app.apply_settings({"AUTO_UPDATE": "0"})
+    assert ok and b.updater.auto is False and "AUTO_UPDATE=0" in (tmp_path / ".env").read_text()
+    f = next(x for x in app.settings_payload() if x["key"] == "AUTO_UPDATE")
+    assert f["type"] == "bool" and f["value"] is False
+    assert b.snapshot()["update"]["local"] == open(os.path.join(os.path.dirname(botmod.__file__), "VERSION")).read().strip()
+
+
+def test_update_that_crashes_on_start_is_refused(tmp_path):
+    """Compiles fine, but fails when loaded: must be refused with nothing changed."""
+    import pytest
+    from updater import install_from_zip
+    (tmp_path / "bot.py").write_text("OLD = True\n")
+    files = {"bot.py": "import does_not_exist_anywhere\n", "VERSION": "9.0"}
+    with pytest.raises(ValueError, match="does not start"):
+        install_from_zip(_zip_of(files), str(tmp_path))
+    assert (tmp_path / "bot.py").read_text() == "OLD = True\n"

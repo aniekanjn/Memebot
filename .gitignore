@@ -1,0 +1,7 @@
+.env
+*.db
+*_state.json
+*.tmp
+.backup/
+__pycache__/
+.pytest_cache/

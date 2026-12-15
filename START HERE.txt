@@ -1,0 +1,59 @@
+MEME COIN BOT - HOW TO START
+============================
+
+This version uses FAKE money on live prices. No wallet is needed.
+No extra packages are needed, only Python.
+
+ANDROID PHONE
+1. Install the Termux app from F-Droid:
+   open https://f-droid.org/packages/com.termux/ in your browser,
+   scroll down and tap "Download APK", then open the file and allow the install.
+   (Do not use the Play Store version.)
+2. Open Termux, type this and press Enter, then tap ALLOW:
+       termux-setup-storage
+3. Copy this whole line, paste it into Termux (long-press > Paste) and press Enter:
+       pkg update -y && pkg install -y unzip && unzip -o "$(ls -t ~/storage/downloads/memebot*.zip | head -1)" -d ~ && bash ~/memebot/android-install.sh
+   Wait a few minutes. If it asks a question, press Enter.
+4. The menu appears. Type 1 and press Enter to start the bot.
+
+From then on: open Termux and type   memebot
+Keep the phone charging and turn OFF battery saving for Termux
+(Settings > Apps > Termux > Battery > Unrestricted), or Android may stop the bot.
+
+WINDOWS
+1. Unzip the folder (right-click memebot.zip > Extract All).
+2. Open the memebot folder and double-click  start.bat
+   - If Windows says "Windows protected your PC", click "More info", then "Run anyway".
+   - If Python is missing, it installs it for you. Then double-click start.bat again.
+3. Type 1 and press Enter to start the bot.
+
+MAC
+1. Double-click memebot.zip to unzip it.
+2. Open the memebot folder, RIGHT-click  start.command  and choose Open, then Open again.
+   - If Python is missing, the download page opens. Install it, then open start.command again.
+3. Type 1 and press Enter to start the bot.
+
+THE MENU
+1. Start the bot and open the app - the app opens in your browser by itself
+2. Open the app (if the bot is already running)
+3. Show my results here (text version)
+4. Quit
+
+THE APP  (http://127.0.0.1:8080)
+Home      - paper balance, chart, open trades with a Sell button
+Watching  - coins being checked right now, and why coins were rejected
+History   - every buy and sell, and the reasons
+Settings  - change the rules, then tap Save settings (works straight away)
+Pause / Resume (top right) stops or restarts new buys.
+
+Make it look like a real app: in Chrome, open the menu (three dots)
+> "Add to Home screen". A Memebot icon appears on your home screen.
+The bot itself still runs in Termux, so start it there first.
+
+UPDATING (Android): download the new memebot.zip, stop the bot (Ctrl+C, then 4),
+then paste:   unzip -o "$(ls -t ~/storage/downloads/memebot*.zip | head -1)" -d ~ && memebot
+Your settings, balance and trades are kept.
+
+To stop the bot: press Ctrl+C (on Android: tap CTRL on the extra keys bar, then C).
+
+If anything goes wrong, take a screenshot and send it to Claude.
