@@ -168,7 +168,7 @@ class Bot:
     # The original single-account API, kept for tools and tests: the "Fresh graduates" account.
     @property
     def broker(self) -> PaperBroker:
-        return self.runners["graduate"].broker
+        return self.spot_runners()[0].broker
 
     @property
     def traded(self) -> set:
@@ -208,7 +208,7 @@ class Bot:
                     if sid in self.runners:
                         self.runners[sid].load_state(rst)
             else:  # single-account state from older versions -> the "Fresh graduates" account
-                self.runners["graduate"].load_state(st)
+                self.spot_runners()[0].load_state(st)
             self.paused = st.get("paused", False)
             window = self.track_window_sec()
             now = time.time()

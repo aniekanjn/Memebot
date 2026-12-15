@@ -12,6 +12,40 @@ from config import Settings, _parse_take_profits  # noqa: E402
 from paper import PaperBroker  # noqa: E402
 
 
+import strategies as _strategies  # noqa: E402
+import pytest  # noqa: E402
+
+REAL_IDS = [sp.id for sp in _strategies.STRATEGIES]
+
+# Strategies removed from the app in the 6-strategy merge. The tests keep plain copies of them to
+# exercise the shared buying, selling and saving code with simple rules.
+_TEST_ONLY = [
+    _strategies.StrategySpec(id="graduate", name="Fresh graduates", summary="test", evidence="test"),
+    _strategies.StrategySpec(id="survivor_day", name="Survivor momentum, daytime", summary="test", evidence="test",
+                             overrides={**_strategies.SURVIVOR, "active_hours_utc": (14, 20)}),
+    _strategies.StrategySpec(id="launch", name="Launch sniper", summary="test", evidence="test", kind="launch",
+                             overrides={"position_size_pct": 1.0, "max_open_positions": 10, "stop_loss_pct": 30,
+                                        "take_profits": [(1.3, 1.0)], "time_stop_min": 5,
+                                        "time_stop_min_gain_pct": 100000, "rug_liquidity_drop_pct": 60,
+                                        "sim_fee_pct": 2.25}),
+]
+
+
+@pytest.fixture(autouse=True)
+def _with_test_strategies(monkeypatch):
+    specs = _TEST_ONLY + list(_strategies.STRATEGIES)
+    monkeypatch.setattr(_strategies, "STRATEGIES", specs)
+    monkeypatch.setattr(_strategies, "BY_ID", {sp.id: sp for sp in specs})
+    import bot as _bot
+    monkeypatch.setattr(_bot, "STRATEGIES", specs)
+    monkeypatch.setattr(_bot, "BY_ID", {sp.id: sp for sp in specs})
+
+
+def test_app_has_six_strategies():
+    assert REAL_IDS == ["survivor", "short_memes", "launch_scalp", "launch_survivor", "launch_momentum",
+                        "launch_learned"]
+
+
 def S(**kw):
     s = Settings()
     for k, v in kw.items():
@@ -390,7 +424,7 @@ def test_app_api(monkeypatch, tmp_path):
         status, state = await get_json(base + "/api/state")
         g = next(x for x in state["strategies"] if x["id"] == "graduate")
         assert status == 200 and g["balance_sol"] == s.starting_balance_sol and state["positions"] == []
-        assert len(state["strategies"]) == 11
+        assert len(state["strategies"]) == len(_strategies.STRATEGIES)
 
         # pause / resume
         assert (await post_json(base + "/api/pause", {}))[0] == 200 and b.paused
@@ -584,10 +618,10 @@ def test_strategies_trade_separately(monkeypatch, tmp_path):
     held = {sid: set(r.broker.positions) for sid, r in b.runners.items()}
     assert held["graduate"] == {"NEW"}
     assert held["survivor"] == {"OLD"}
-    assert held["survivor_day"] == set() and held["runner"] == set()
+    assert held["survivor_day"] == set()
     # each account paid for its own trade
     assert b.runners["graduate"].broker.balance_sol < s.starting_balance_sol
-    assert b.runners["runner"].broker.balance_sol == s.starting_balance_sol
+    assert b.runners["survivor_day"].broker.balance_sol == s.starting_balance_sol
     rows = b.store.db.execute("SELECT mint, strategy FROM trades").fetchall()
     assert set(rows) == {("NEW", "graduate"), ("OLD", "survivor")}
     # a second scan does not buy the same coin twice
@@ -1219,7 +1253,7 @@ def test_let_winners_run_trails_instead_of_taking_profit():
     from strategy import Position, exit_actions
     from strategies import BY_ID
     from dataclasses import replace
-    s = replace(S(), **BY_ID["launch_runner"].overrides)
+    s = replace(S(), **BY_ID["launch_survivor"].overrides)   # merged: survivors now let winners run
     pos = Position(mint="R", symbol="R", entry_price=1.0, tokens=100, cost_sol=0.05, opened_at=0,
                    entry_liquidity_usd=0)
     assert exit_actions(pos, 1.5, 0, 10, s) == []                       # +50%: no take-profit, keep riding
@@ -1343,3 +1377,16 @@ def test_simulate_scores_the_rising_entry():
     k = insights.exit_key("rise", *insights.SCALP_EXIT)
     # rise seen at t=6 (+0.7 SOL since t=0, higher than t=4): buys at t=8 (1.06), sells at 1.2 (>= +7%)
     assert abs(r[k] - (1.2 * (1 - c) / (1.06 * (1 + c)) - 1)) < 1e-12
+
+
+def test_momentum_entry_is_replayed_with_each_exit():
+    import insights
+    # 2 s reads; SOL in the curve jumps to ~52 (22 really in) after 80 s and keeps rising slowly
+    path = [(i * 2, ((30 + (20 if i > 40 else 0) + i * 0.05) / 30) ** 2, False, 30 + (20 if i > 40 else 0) + i * 0.05)
+            for i in range(200)]
+    r = insights.simulate(path, 1, 1)["results"]
+    keys = [insights.exit_key("mom", *e) for e, _ in insights.MOMO_EXITS]
+    assert all(k in r for k in keys)
+    assert r[keys[3]] > r[keys[0]] > r[keys[2]] > 0          # steady rise: bigger target earns more
+    rep = insights.find_rule([{"ts": 1, "dev_sol": 1, "creator_n": 1, "feats": {"_v": insights.FORMAT}, "results": r}])
+    assert [x["label"] for x in rep["by_signal"] if x["label"].startswith("Launch momentum")][0].endswith("6 min")

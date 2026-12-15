@@ -45,6 +45,14 @@ SCALP_EXIT = (1.07, 0.79, None, 300)     # Launch scalper: +7% / −21%, 5 min
 RISE_WINDOW, RISE_SECS, RISE_FLOW = 60, 6, 0.5   # scalper waits up to 60 s for 0.5+ SOL of buying in 6 s
 EXTRA_EXITS = [SCALP_EXIT]
 
+# Launch momentum (mid-curve): its entry replayed with several exits, to tune it from data
+MOMO_EXITS = [
+    ((1.08, 0.82, None, 360), "now: +8% / −18%"),
+    ((1.08, 0.90, None, 360), "tighter stop: +8% / −10%"),
+    ((1.05, 0.82, None, 360), "faster profit: +5% / −18%"),
+    ((1.15, 0.82, None, 360), "bigger profit: +15% / −18%"),
+]
+
 DEV_MINS = [0.3, 1.0]
 DEV_MAXES = [None, 2.0]
 CREATOR_MAXES = [None, 1]       # 1 = creator's first launch in the last 24 hours
@@ -70,6 +78,22 @@ def _rise_index(path: list[tuple]) -> int | None:
             return None
         win = [pt for pt in path[:i + 1] if pt[0] >= t - RISE_SECS - 0.5]
         if _v(path[i]) - _v(win[0]) >= RISE_FLOW and _v(path[i]) > _v(path[i - 1]):
+            nxt = i + 1
+            return nxt if nxt < len(path) - 1 and not path[nxt][2] else None
+    return None
+
+
+def _momentum_index(path: list[tuple]) -> int | None:
+    """Where Launch momentum would buy: first read 60–300 s in with 19–80 SOL really in the curve,
+    0.25+ SOL of net buying over the last 10 s and SOL still rising; it fills at the next read."""
+    for i in range(1, len(path) - 1):
+        t, v = path[i][0], _v(path[i])
+        if t > 300 or path[i][2]:
+            return None
+        if t < 60 or not (19 <= v - VIRTUAL_SOL_START <= 80):
+            continue
+        win = [pt for pt in path[:i + 1] if pt[0] >= t - 10]
+        if v - _v(win[0]) >= 0.25 and v > _v(path[i - 1]):
             nxt = i + 1
             return nxt if nxt < len(path) - 1 and not path[nxt][2] else None
     return None
@@ -122,6 +146,11 @@ def simulate(path: list[tuple], dev_sol: float, launch_px: float) -> dict:
         }
         for (tp, sl, tr, hold), r in _exits_from(path, idx).items():
             results[exit_key(d, tp, sl, tr, hold)] = r
+    mi = _momentum_index(path)
+    if mi is not None:
+        ex = [e for e, _ in MOMO_EXITS]
+        for e, r in _exits_from(path, mi, ex).items():
+            results[exit_key("mom", *e)] = r
     ri = _rise_index(path)
     if ri is not None:
         results[exit_key("rise", *SCALP_EXIT)] = _exits_from(path, ri, [SCALP_EXIT])[SCALP_EXIT]
@@ -225,6 +254,9 @@ def find_rule(rows: list[dict], min_train: int = 40, min_test: int = 25) -> dict
         ("Creator launched 2+ today", lambda r: ck in r["results"] and r["creator_n"] > 1, ck),
         ("Creator buy over 2 SOL", lambda r: ck in r["results"] and r["dev_sol"] > 2, ck),
     ]
+    for e, lab in MOMO_EXITS:
+        km = exit_key("mom", *e)
+        signals.append((f"Launch momentum, {lab}, 6 min", lambda r, km=km: km in r["results"], km))
     for label, ok, key in signals:
         report["by_signal"].append({"label": label, **_stats([r["results"][key] for r in rows if ok(r)])})
 
