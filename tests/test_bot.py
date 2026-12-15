@@ -1295,9 +1295,9 @@ def test_launch_scalper_takes_small_profit_fast():
     s = replace(S(), **BY_ID["launch_scalp"].overrides)
     pos = Position(mint="SC", symbol="SC", entry_price=1.0, tokens=100, cost_sol=0.05, opened_at=0,
                    entry_liquidity_usd=0)
-    assert exit_actions(pos, 1.05, 0, 10, s) == []
-    out = exit_actions(pos, 1.08, 0, 20, s)
-    assert out == [(1.0, "take-profit 1.07x")]
+    assert exit_actions(pos, 1.10, 0, 10, s) == []
+    out = exit_actions(pos, 1.15, 0, 20, s)
+    assert out == [(1.0, "take-profit 1.14x")]
     pos2 = Position(mint="SD", symbol="SD", entry_price=1.0, tokens=100, cost_sol=0.05, opened_at=0,
                     entry_liquidity_usd=0)
     assert exit_actions(pos2, 0.82, 0, 20, s) == []                      # −18%: still holding
@@ -1371,12 +1371,12 @@ def test_scalper_waits_until_the_price_rises(monkeypatch, tmp_path):
 def test_simulate_scores_the_rising_entry():
     import insights
     path = [(0, 1.0, False, 31.0), (2, 0.98, False, 30.9), (4, 1.0, False, 31.0), (6, 1.05, False, 31.6),
-            (8, 1.06, False, 31.7), (10, 1.2, False, 33.0), (300, 1.0, False, 31.0)]
+            (8, 1.06, False, 31.7), (10, 1.3, False, 33.5), (300, 1.0, False, 31.0)]
     r = insights.simulate(path, dev_sol=1.5, launch_px=1.0)["results"]
     c = insights.COST_PER_SIDE
     k = insights.exit_key("rise", *insights.SCALP_EXIT)
-    # rise seen at t=6 (+0.7 SOL since t=0, higher than t=4): buys at t=8 (1.06), sells at 1.2 (>= +7%)
-    assert abs(r[k] - (1.2 * (1 - c) / (1.06 * (1 + c)) - 1)) < 1e-12
+    # rise seen at t=6 (+0.7 SOL since t=0, higher than t=4): buys at t=8 (1.06), sells at 1.3 (>= +14%)
+    assert abs(r[k] - (1.3 * (1 - c) / (1.06 * (1 + c)) - 1)) < 1e-12
 
 
 def test_momentum_entry_is_replayed_with_each_exit():
