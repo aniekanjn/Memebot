@@ -95,6 +95,19 @@ STRATEGIES: list[StrategySpec] = [
         },
     ),
     StrategySpec(
+        id="launch_scalp",
+        name="Launch scalper",
+        summary="Buys new Pump.fun coins seconds after launch like the Launch sniper (creator bought 1+ SOL), but takes a small profit fast: sells as soon as the price is up 7% (about +2% after fees). Wide stop at −50%, out after 5 minutes.",
+        evidence="Your idea: many small, fast wins instead of rare +30% ones. A price rise under about 5% loses money after Pump.fun's fee and tip, so +7% is the smallest target that pays. Small wins with a wide stop need roughly 96 wins in every 100 trades to break even. Not yet proven to profit.",
+        kind="launch",
+        overrides={
+            "position_size_pct": 1.0, "max_open_positions": 10,
+            "stop_loss_pct": 50, "take_profits": [(1.07, 1.0)],
+            "time_stop_min": 5, "time_stop_min_gain_pct": 100000,
+            "rug_liquidity_drop_pct": 60, "sim_fee_pct": 2.25,
+        },
+    ),
+    StrategySpec(
         id="launch_survivor",
         name="Launch, first-minute survivors",
         summary="Waits 60 seconds after launch. Buys only if the creator has not dumped, 1+ SOL is still flowing in, the creator bought 0.3–2 SOL and has no other launch today. Sells at +30% or −30%, or after 5 minutes.",

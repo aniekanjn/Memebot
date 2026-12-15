@@ -40,6 +40,10 @@ HOLDS_SEC = [120, 300, 600]
 EXIT_GRID = [(tp, sl, tr, h) for tp in TAKE_PROFITS for sl in STOP_LOSSES for tr in TRAILS for h in HOLDS_SEC
              if not (tp is None and tr is None)]   # no take-profit needs a trailing stop
 
+# exits scored on every launch for the app's signal rows, but not searched by the rule finder
+SCALP_EXIT = (1.07, 0.5, None, 300)      # Launch scalper: +7% / −50%, 5 min
+EXTRA_EXITS = [SCALP_EXIT]
+
 DEV_MINS = [0.3, 1.0]
 DEV_MAXES = [None, 2.0]
 CREATOR_MAXES = [None, 1]       # 1 = creator's first launch in the last 24 hours
@@ -61,7 +65,7 @@ def _exits_from(path: list[tuple], start: int) -> dict[tuple, float]:
     t_in, p0 = path[start][0], path[start][1]
     entry = p0 * (1 + COST_PER_SIDE)
     out = {}
-    for tp, sl, trail, hold in EXIT_GRID:
+    for tp, sl, trail, hold in EXIT_GRID + EXTRA_EXITS:
         exit_px = path[-1][1]
         peak = p0
         for pt in path[start + 1:]:
@@ -181,6 +185,7 @@ def find_rule(rows: list[dict], min_train: int = 40, min_test: int = 25) -> dict
     k60 = exit_key(60, 1.3, 0.7, None, 300)
     krun = exit_key(60, None, 0.85, 0.25, 600)
     kmom = exit_key(60, 1.15, 0.85, None, 300)
+    kscalp = exit_key(0, *SCALP_EXIT)
 
     def f60(r):
         return r["feats"].get("60") or {}
@@ -188,6 +193,7 @@ def find_rule(rows: list[dict], min_train: int = 40, min_test: int = 25) -> dict
     signals = [
         ("Buy at once, out after 5 min (current)", lambda r: ck in r["results"], ck),
         ("Buy at once, out after 2 min (before)", lambda r: k2 in r["results"], k2),
+        ("Scalper: buy at once, +7% / −50%, 5 min", lambda r: kscalp in r["results"] and r["dev_sol"] >= 1.0, kscalp),
         ("Wait 60 s, any coin", lambda r: k60 in r["results"], k60),
         ("Wait 60 s, creator did not dump", lambda r: k60 in r["results"] and not f60(r).get("dumped"), k60),
         ("Wait 60 s, no dump, let winners run (−15% stop, trailing 25%)",

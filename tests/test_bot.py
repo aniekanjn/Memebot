@@ -390,7 +390,7 @@ def test_app_api(monkeypatch, tmp_path):
         status, state = await get_json(base + "/api/state")
         g = next(x for x in state["strategies"] if x["id"] == "graduate")
         assert status == 200 and g["balance_sol"] == s.starting_balance_sol and state["positions"] == []
-        assert len(state["strategies"]) == 10
+        assert len(state["strategies"]) == 11
 
         # pause / resume
         assert (await post_json(base + "/api/pause", {}))[0] == 200 and b.paused
@@ -628,7 +628,7 @@ def test_strategy_toggles_via_settings(tmp_path):
     ok, _ = app.apply_settings({"STRATEGY_GRADUATE": "0"})
     assert ok and not b.runners["graduate"].enabled
     assert "STRATEGY_GRADUATE=0" in (tmp_path / ".env").read_text()
-    ok, msg = app.apply_settings({k: "0" for k in ("STRATEGY_GRADUATE", "STRATEGY_SURVIVOR", "STRATEGY_SURVIVOR_DAY", "STRATEGY_RUNNER", "STRATEGY_SHORT_MEMES", "STRATEGY_LAUNCH", "STRATEGY_LAUNCH_SURVIVOR", "STRATEGY_LAUNCH_LEARNED", "STRATEGY_LAUNCH_RUNNER", "STRATEGY_LAUNCH_MOMENTUM")})
+    ok, msg = app.apply_settings({k: "0" for k in ("STRATEGY_GRADUATE", "STRATEGY_SURVIVOR", "STRATEGY_SURVIVOR_DAY", "STRATEGY_RUNNER", "STRATEGY_SHORT_MEMES", "STRATEGY_LAUNCH", "STRATEGY_LAUNCH_SURVIVOR", "STRATEGY_LAUNCH_LEARNED", "STRATEGY_LAUNCH_RUNNER", "STRATEGY_LAUNCH_MOMENTUM", "STRATEGY_LAUNCH_SCALP")})
     assert not ok and "at least one" in msg
     fields = app.settings_payload()
     assert fields[0]["type"] == "bool" and fields[0]["value"] is False
@@ -1038,7 +1038,7 @@ def test_simulate_entries_and_exits():
     assert abs(r[k(0, None, 0.7, 0.25, 600)] - (1.0 * (1 - c) / e0 - 1)) < 1e-12
     assert abs(f["30"]["inflow"] - 3.2) < 1e-12 and not f["30"]["dumped"]
     assert abs(f["60"]["inflow"] - 0.2) < 1e-12 and f["60"]["dumped"]       # 3.8 SOL pulled out from the peak
-    assert len([k for k in r if k.startswith("0|")]) == len(insights.EXIT_GRID)
+    assert len([k for k in r if k.startswith("0|")]) == len(insights.EXIT_GRID) + len(insights.EXTRA_EXITS)
 
 
 def _rows(n, edge):
@@ -1116,7 +1116,7 @@ def test_first_minute_survivor_strategy(monkeypatch, tmp_path):
     monkeypatch.setattr(launchmod, "read_curves", fake_read)
     b = botmod.Bot(S(db_path=str(tmp_path / "sv.db")))
     b.sol_usd = 100.0
-    b.s.strategy_enabled = {"launch": False, "launch_learned": False, "launch_runner": False, "launch_momentum": False}
+    b.s.strategy_enabled = {"launch": False, "launch_learned": False, "launch_runner": False, "launch_momentum": False, "launch_scalp": False}
     r, d = b.runners["launch_survivor"], b.launch_desk
 
     def launch(mint, dev=1.0, creator=None):
@@ -1195,7 +1195,7 @@ def test_launch_momentum_buys_mid_curve_on_buying_pressure(monkeypatch, tmp_path
     b = botmod.Bot(S(db_path=str(tmp_path / "mo.db")))
     b.sol_usd = 100.0
     b.s.strategy_enabled = {k: k == "launch_momentum" for k in ("launch", "launch_survivor", "launch_learned",
-                                                                 "launch_runner", "launch_momentum")}
+                                                                 "launch_runner", "launch_momentum", "launch_scalp")}
     r, d = b.runners["launch_momentum"], b.launch_desk
     b.on_new_token(_launch_ev("MO", dev=0.5))
     assert ("launch_momentum", "MO") not in d.pending                 # doesn't buy at launch
@@ -1252,3 +1252,20 @@ def test_old_shadow_rows_are_ignored_and_pruned(tmp_path):
     rows = _rows(3, True)
     _log_rows(st, rows)
     assert len(insights.load_rows(str(tmp_path / "p.db"))) == 3
+
+
+def test_launch_scalper_takes_small_profit_fast():
+    from strategy import Position, exit_actions
+    from strategies import BY_ID
+    from dataclasses import replace
+    s = replace(S(), **BY_ID["launch_scalp"].overrides)
+    pos = Position(mint="SC", symbol="SC", entry_price=1.0, tokens=100, cost_sol=0.05, opened_at=0,
+                   entry_liquidity_usd=0)
+    assert exit_actions(pos, 1.05, 0, 10, s) == []
+    out = exit_actions(pos, 1.08, 0, 20, s)
+    assert out == [(1.0, "take-profit 1.07x")]
+    pos2 = Position(mint="SD", symbol="SD", entry_price=1.0, tokens=100, cost_sol=0.05, opened_at=0,
+                    entry_liquidity_usd=0)
+    assert exit_actions(pos2, 0.65, 0, 20, s) == []                      # −35% would stop the sniper, not this
+    assert "stop-loss" in exit_actions(pos2, 0.49, 0, 30, s)[0][1]
+    assert "time stop" in exit_actions(pos2, 0.9, 0, 301, s)[0][1]
