@@ -1669,3 +1669,50 @@ def test_money_settings_apply_to_every_strategy(tmp_path):
     env = (tmp_path / ".env").read_text()
     assert "POSITION_SIZE_PCT=7" in env and "MAX_OPEN_POSITIONS=3" in env
     assert {f["key"]: f["value"] for f in app.settings_payload()}["POSITION_SIZE_PCT"] == 7
+
+
+def _noise_rows(n, seed):
+    import random
+    from math import exp
+    import insights
+    rng = random.Random(seed)
+    rows = []
+    for k in range(n):
+        p, path = 1.0, []
+        for i in range(300):
+            p *= exp(rng.gauss(0, 0.04) - 0.0008)
+            path.append((i * 2, p, False, 30 * p ** 0.5 + 20))
+        sim = insights.simulate(path, 1.5, 1.0)
+        rows.append({"ts": k, "dev_sol": 1.5, "creator_n": 1, "feats": sim["feats"], "results": sim["results"]})
+    return rows
+
+
+def test_exit_tuner_switches_only_when_proven(tmp_path):
+    import insights
+    import bot as botmod
+    rows = _noise_rows(600, 9)
+    assert not any(v["validated"] for v in insights.tune_exits(rows).values())      # noise: keep exits
+    planted = insights.exit_key("xtmb", 1.2, 0.9, None, 360)
+    for r in rows:
+        if planted in r["results"]:
+            r["results"][planted] += 0.15
+    xt = insights.tune_exits(rows)
+    assert xt["launch_momentum"]["validated"] and xt["launch_momentum"]["exit"] == (1.2, 0.9, None, 360)
+    b = botmod.Bot(S(db_path=str(tmp_path / "xt.db")))
+    _log_rows(b.store, rows)
+    rep = b.refresh_rule()
+    s = b.runners["launch_momentum"].settings()
+    assert s.take_profits == [(1.2, 1.0)] and abs(s.stop_loss_pct - 10) < 1e-9
+    assert any(x["strategy"] == "Launch momentum (mid-curve)" and x["validated"] for x in rep["exit_tuning"])
+
+
+def test_stats_show_average_win_loss_and_break_even(tmp_path):
+    import report
+    from storage import Store
+    st = Store(str(tmp_path / "r.db"))
+    for i, pnl in enumerate([0.004, 0.004, 0.004, -0.011]):      # 3 wins of +8%, 1 loss of -22% on 0.05 SOL
+        st.log_trade(f"M{i}", "S", "buy", 1, 1, 0.05, 0.0, "", strategy="x")
+        st.log_trade(f"M{i}", "S", "sell", 1, 1, 0.05 + pnl, pnl, "", strategy="x")
+    out = report.summarize(str(tmp_path / "r.db"), "x")
+    assert abs(out["avg_win_pct"] - 0.08) < 1e-9 and abs(out["avg_loss_pct"] + 0.22) < 1e-9
+    assert abs(out["breakeven_win_rate"] - 0.22 / 0.30) < 1e-9 and out["win_rate"] == 0.75

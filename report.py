@@ -38,10 +38,12 @@ def summarize(path: str = "memebot.db", strategy: str | None = None) -> dict:
     finally:
         db.close()
 
-    per: dict[str, dict] = defaultdict(lambda: {"symbol": "", "pnl": 0.0, "exits": []})
-    for mint, symbol, side, _sol, pnl, reason, strat in rows:
+    per: dict[str, dict] = defaultdict(lambda: {"symbol": "", "pnl": 0.0, "exits": [], "cost": 0.0})
+    for mint, symbol, side, sol, pnl, reason, strat in rows:
         t = per[f"{strat}:{mint}"]
         t["symbol"] = symbol
+        if side in ("buy", "short"):
+            t["cost"] += sol or 0.0
         if side in ("sell", "cover"):
             t["pnl"] += pnl
             t["exits"].append(reason)
@@ -52,7 +54,14 @@ def summarize(path: str = "memebot.db", strategy: str | None = None) -> dict:
     for t in closed:
         for r in t["exits"]:
             reasons[_short_reason(r)] += 1
+    win_pct = [t["pnl"] / t["cost"] for t in closed if t["pnl"] > 0 and t["cost"] > 0]
+    loss_pct = [t["pnl"] / t["cost"] for t in closed if t["pnl"] <= 0 and t["cost"] > 0]
+    aw = sum(win_pct) / len(win_pct) if win_pct else None
+    al = sum(loss_pct) / len(loss_pct) if loss_pct else None
     out.update(
+        avg_win_pct=aw, avg_loss_pct=al,
+        # win rate needed to break even with these average win and loss sizes
+        breakeven_win_rate=(-al / (aw - al)) if aw is not None and al is not None and aw - al > 0 else None,
         opened=len(per), closed=len(closed), wins=len(wins), losses=len(losses),
         win_rate=(len(wins) / len(closed)) if closed else None,
         avg_win=(sum(wins) / len(wins)) if wins else None,

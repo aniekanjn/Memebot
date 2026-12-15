@@ -93,6 +93,7 @@ class Runner:
 
     dynamic: dict | None = None      # rule learned at run time (Launch sniper, learned)
     book_tune: dict | None = None    # best-proven book settings for this strategy (candle length, swing size)
+    exit_tune: dict | None = None    # best-proven take-profit / stop-loss for this strategy
     needs_rule: bool = False
 
     def settings(self) -> Settings:
@@ -102,6 +103,8 @@ class Runner:
             s = replace(s, **self.dynamic)
         if self.book_tune:
             s = replace(s, **self.book_tune)
+        if self.exit_tune:
+            s = replace(s, **self.exit_tune)
         if hasattr(self, "broker"):
             self.broker.s = s
         return s
@@ -507,6 +510,20 @@ class Bot:
                     log.info("Book settings for %s: %s", r2.spec.name,
                              f"{tb['candle']} s candles, {tb['swing']}% swing (proven better)" if new_tune
                              else "default (no better setting proven)")
+        exits = insights.tune_exits(rows)
+        for sid, xt in exits.items():
+            r2 = self.runners.get(sid)
+            if r2 is None:
+                continue
+            tp, sl, _tr, _hold = xt["exit"]
+            new_x = {"take_profits": [(tp, 1.0)], "stop_loss_pct": round((1 - sl) * 100, 4)} if xt["validated"] else None
+            if new_x != r2.exit_tune:
+                r2.exit_tune = new_x
+                log.info("Exits for %s: %s", r2.spec.name,
+                         f"+{(tp - 1) * 100:.0f}% / -{(1 - sl) * 100:.0f}% (proven better)" if new_x else "unchanged")
+        report["exit_tuning"] = [{"strategy": self.runners[sid].spec.name if sid in self.runners else sid,
+                                  "tp": xt["exit"][0], "sl": xt["exit"][1], "validated": xt["validated"],
+                                  "result": xt["result"], "tested": xt["tested"]} for sid, xt in exits.items()]
         report["book_tuning"] = [{"strategy": self.runners[sid].spec.name if sid in self.runners else sid,
                                   "candle": tb["candle"], "swing": tb["swing"], "validated": tb["validated"],
                                   "result": tb["result"], "tested": tb["tested"]} for sid, tb in tuning.items()]

@@ -73,7 +73,10 @@ BOOK_CANDLE_SEC, BOOK_SWING_PCT = 10, 10       # default for the live launch str
 # Book settings the tuner tries: (candle length in seconds, smallest impulse wave in %)
 BOOK_GRID = [(10, 6), (10, 10), (10, 15), (20, 6), (20, 10), (20, 15)]
 BEST_EXIT = (1.15, 0.85, None, 360)             # Best of the research: +15% / −15%, 6 min
-SURV_EXIT = (None, 0.8, 0.25, 600)              # Launch survivors: trailing 25% once up 20%, −20% stop, 10 min
+SURV_EXIT = (None, 0.8, 0.25, 600)
+# Exit tuner: take-profit x stop-loss combinations replayed on each strategy's own entry
+SCALP_EXIT_GRID = [(tp, sl, None, 300) for tp in (1.08, 1.14, 1.2, 1.3) for sl in (0.9, 0.85, 0.79)]
+MOMO_EXIT_GRID = [(tp, sl, None, 360) for tp in (1.08, 1.12, 1.15, 1.2) for sl in (0.9, 0.85, 0.82)]              # Launch survivors: trailing 25% once up 20%, −20% stop, 10 min
 
 
 def _book_ok_at(path: list[tuple], candle_sec: float = BOOK_CANDLE_SEC, swing: float = BOOK_SWING_PCT):
@@ -212,13 +215,18 @@ def simulate(path: list[tuple], dev_sol: float, launch_px: float) -> dict:
             results[exit_key("book", *e)] = r
     rbi = _first(path, lambda i: _rising_at(path, i) and book_ok(i), 180)
     if rbi is not None:
-        results[exit_key("risebook", *SCALP_EXIT)] = _exits_from(path, rbi, [SCALP_EXIT])[SCALP_EXIT]
+        res = _exits_from(path, rbi, [SCALP_EXIT] + SCALP_EXIT_GRID)
+        results[exit_key("risebook", *SCALP_EXIT)] = res[SCALP_EXIT]
+        for e in SCALP_EXIT_GRID:
+            results[exit_key("xtrb", *e)] = res[e]
     mbi = _first(path, lambda i: _momentum_at(path, i) and book_ok(i), 300)
     if mbi is not None:
         e = MOMO_EXITS[0][0]
-        res = _exits_from(path, mbi, [e, BEST_EXIT])
+        res = _exits_from(path, mbi, [e, BEST_EXIT] + MOMO_EXIT_GRID)
         results[exit_key("mombook", *e)] = res[e]
         results[exit_key("bestbook", *BEST_EXIT)] = res[BEST_EXIT]
+        for g in MOMO_EXIT_GRID:
+            results[exit_key("xtmb", *g)] = res[g]
     # the tuner: the same three launch entries under each book setting
     for cs_sec, sw in BOOK_GRID:
         ok = book_ok if (cs_sec, sw) == (BOOK_CANDLE_SEC, BOOK_SWING_PCT) else _book_ok_at(path, cs_sec, sw)
@@ -462,4 +470,48 @@ def tune_book(rows: list[dict]) -> dict:
         chosen = best if ok else default
         out[sid] = {"candle": chosen["candle"], "swing": chosen["swing"], "validated": ok,
                     "result": chosen["all"], "tested": len(rs), "options": scored}
+    return out
+
+
+# ---------- exit tuner ----------
+# strategy -> (replayed entry, which launches it trades, its current exit, the exits to try)
+EXIT_TUNE = {
+    "launch_scalp": ("xtrb", lambda r: r["dev_sol"] >= 1.0, SCALP_EXIT, SCALP_EXIT_GRID),
+    "launch_momentum": ("xtmb", lambda r: True, MOMO_EXITS[0][0], MOMO_EXIT_GRID),
+    "launch_best": ("xtmb", lambda r: r["dev_sol"] <= 2.0 and r["creator_n"] <= 1, BEST_EXIT, MOMO_EXIT_GRID),
+}
+
+
+def tune_exits(rows: list[dict]) -> dict:
+    """For each strategy: which take-profit / stop-loss works best on its own entries?
+    Chosen on the older 60% of launches; switched on only if it also makes money on the newer 40%
+    with 95% confidence AND beats the current exit there. Otherwise the current exit stays."""
+    out = {}
+    for sid, (entry, keep, current, grid) in EXIT_TUNE.items():
+        rs = [r for r in rows if keep(r)]
+        split = int(len(rs) * 0.6)
+        train, test = rs[:split], rs[split:]
+        cur_k = exit_key(entry, *current)
+        scored = []
+        for e in grid:
+            k = exit_key(entry, *e)
+            scored.append({"exit": e, "train": _stats([r["results"][k] for r in train if k in r["results"]]),
+                           "test": _stats([r["results"][k] for r in test if k in r["results"]]),
+                           "all": _stats([r["results"][k] for r in rs if k in r["results"]])})
+        cur = next((x for x in scored if x["exit"] == current), None)
+        if cur is None:          # current exit is not in the grid: score it on the same launches
+            cur = {"exit": current, "test": _stats([r["results"][cur_k] for r in test if cur_k in r["results"]]),
+                   "all": _stats([r["results"][cur_k] for r in rs if cur_k in r["results"]])}
+
+        def t_of(x):
+            tt = x["train"]["t"]
+            return -1e9 if tt is None else (1e9 if tt == float("inf") else tt)
+        ranked = sorted([x for x in scored if x["train"]["n"] >= 20], key=t_of, reverse=True)
+        best = ranked[0] if ranked else None
+        ok = bool(best and best["train"]["avg"] > 0 and best["test"]["n"] >= TUNE_MIN_TEST
+                  and best["test"]["avg"] > 0 and (best["test"]["t"] or 0) >= MIN_TEST_T
+                  and (cur["test"]["avg"] is None or best["test"]["avg"] > cur["test"]["avg"]))
+        chosen = best if ok else cur
+        out[sid] = {"exit": chosen["exit"], "validated": ok, "result": chosen["all"], "tested": len(rs),
+                    "current": current}
     return out
