@@ -92,6 +92,7 @@ class Runner:
         self.equity_history: deque = deque(maxlen=1440)
 
     dynamic: dict | None = None      # rule learned at run time (Launch sniper, learned)
+    book_tune: dict | None = None    # best-proven book settings for this strategy (candle length, swing size)
     needs_rule: bool = False
 
     def settings(self) -> Settings:
@@ -99,6 +100,8 @@ class Runner:
         s = self.spec.settings(self.base)
         if self.dynamic:
             s = replace(s, **self.dynamic)
+        if self.book_tune:
+            s = replace(s, **self.book_tune)
         if hasattr(self, "broker"):
             self.broker.s = s
         return s
@@ -486,13 +489,27 @@ class Bot:
 
     def refresh_rule(self) -> dict:
         """Re-run the rule finder on the shadow tests and update the learned strategy."""
-        report = insights.find_rule(insights.load_rows(self.s.db_path))
+        rows = insights.load_rows(self.s.db_path)
+        report = insights.find_rule(rows)
         r = self.runners.get("launch_learned")
         if r is not None:
             new = insights.rule_overrides(report["best"]) if report["validated"] else None
             if new != r.dynamic:
                 r.dynamic = new
                 log.info("Learned launch rule %s", "updated" if new else "paused: no rule holds up on newer launches")
+        tuning = insights.tune_book(rows)
+        for sid, tb in tuning.items():
+            r2 = self.runners.get(sid)
+            if r2 is not None:
+                new_tune = {"book_candle_sec": tb["candle"], "book_swing_pct": tb["swing"]} if tb["validated"] else None
+                if new_tune != r2.book_tune:
+                    r2.book_tune = new_tune
+                    log.info("Book settings for %s: %s", r2.spec.name,
+                             f"{tb['candle']} s candles, {tb['swing']}% swing (proven better)" if new_tune
+                             else "default (no better setting proven)")
+        report["book_tuning"] = [{"strategy": self.runners[sid].spec.name if sid in self.runners else sid,
+                                  "candle": tb["candle"], "swing": tb["swing"], "validated": tb["validated"],
+                                  "result": tb["result"], "tested": tb["tested"]} for sid, tb in tuning.items()]
         self.insights = report
         return report
 

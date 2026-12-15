@@ -69,23 +69,30 @@ def exit_key(delay: int, tp, sl: float, trail, hold: int) -> str:
     return f"{delay}|{'-' if tp is None else f'{tp:g}'}|{sl:g}|{'-' if trail is None else f'{trail:g}'}|{hold}"
 
 
-BOOK_CANDLE_SEC, BOOK_SWING_PCT = 10, 10       # same as the live launch strategies
+BOOK_CANDLE_SEC, BOOK_SWING_PCT = 10, 10       # default for the live launch strategies
+# Book settings the tuner tries: (candle length in seconds, smallest impulse wave in %)
+BOOK_GRID = [(10, 6), (10, 10), (10, 15), (20, 6), (20, 10), (20, 15)]
+SURV_EXIT = (None, 0.8, 0.25, 600)              # Launch survivors: trailing 25% once up 20%, −20% stop, 10 min
 
 
-def _book_ok_at(path: list[tuple]):
-    """book_ok(i): would the book's rules allow a buy at read i? Checked on finished 10 s candles,
+def _book_ok_at(path: list[tuple], candle_sec: float = BOOK_CANDLE_SEC, swing: float = BOOK_SWING_PCT):
+    """book_ok(i): would the book's rules allow a buy at read i? Checked on finished candles,
     re-evaluated once per new candle (as the live bot does in effect)."""
     import patterns
     pts = [(pt[0], pt[1]) for pt in path]
     cache: dict[int, bool] = {}
 
     def ok(i: int) -> bool:
-        k = int((path[i][0] - path[0][0]) // BOOK_CANDLE_SEC)
+        k = int((path[i][0] - path[0][0]) // candle_sec)
         if k not in cache:
-            cs = patterns.candles_from_points(pts[:i + 1], BOOK_CANDLE_SEC, path[i][0])
-            cache[k] = patterns.book_signal(cs, "long", BOOK_SWING_PCT)["ok"]
+            cs = patterns.candles_from_points(pts[:i + 1], candle_sec, path[i][0])
+            cache[k] = patterns.book_signal(cs, "long", swing)["ok"]
         return cache[k]
     return ok
+
+
+def tune_key(strategy: str, candle_sec: float, swing: float) -> str:
+    return f"tb{candle_sec:g}_{swing:g}|{strategy}"
 
 
 def _first(path: list[tuple], cond, until: float) -> int | None:
@@ -208,6 +215,19 @@ def simulate(path: list[tuple], dev_sol: float, launch_px: float) -> dict:
     if mbi is not None:
         e = MOMO_EXITS[0][0]
         results[exit_key("mombook", *e)] = _exits_from(path, mbi, [e])[e]
+    # the tuner: the same three launch entries under each book setting
+    for cs_sec, sw in BOOK_GRID:
+        ok = book_ok if (cs_sec, sw) == (BOOK_CANDLE_SEC, BOOK_SWING_PCT) else _book_ok_at(path, cs_sec, sw)
+        i1 = _first(path, lambda i: _rising_at(path, i) and ok(i), 180)
+        if i1 is not None:
+            results[tune_key("scalp", cs_sec, sw)] = _exits_from(path, i1, [SCALP_EXIT])[SCALP_EXIT]
+        i2 = _first(path, lambda i: _momentum_at(path, i) and ok(i), 300)
+        if i2 is not None:
+            e = MOMO_EXITS[0][0]
+            results[tune_key("mom", cs_sec, sw)] = _exits_from(path, i2, [e])[e]
+        i3 = _first(path, lambda i: path[i][0] >= 60 and ok(i), 180)
+        if i3 is not None:
+            results[tune_key("surv", cs_sec, sw)] = _exits_from(path, i3, [SURV_EXIT])[SURV_EXIT]
     ri = _rise_index(path)
     if ri is not None:
         results[exit_key("rise", *SCALP_EXIT)] = _exits_from(path, ri, [SCALP_EXIT])[SCALP_EXIT]
@@ -393,3 +413,44 @@ def rule_overrides(best: dict) -> dict:
         "trail_activate_mult": TRAIL_ACTIVATE if best.get("trail") is not None else None,
         "time_stop_min": best["hold"] / 60, "time_stop_min_gain_pct": 100000,
     }
+
+
+# ---------- book tuner ----------
+TUNE_STRATEGIES = {
+    "launch_scalp": ("scalp", lambda r: r["dev_sol"] >= 1.0),
+    "launch_momentum": ("mom", lambda r: True),
+    "launch_survivor": ("surv", lambda r: 0.3 <= r["dev_sol"] <= 2.0 and r["creator_n"] <= 1
+                        and not (r["feats"].get("60") or {}).get("dumped", True)
+                        and (r["feats"].get("60") or {}).get("inflow", 0) >= 1.0),
+}
+TUNE_MIN_TEST = 30
+
+
+def tune_book(rows: list[dict]) -> dict:
+    """For each launch strategy: which book setting (candle length, swing size) works best?
+    Picked on the older 60% of launches, kept only if it also makes money on the newer 40%
+    (95% confidence) AND beats the default there. Otherwise the default stays."""
+    out = {}
+    for sid, (name, keep) in TUNE_STRATEGIES.items():
+        rs = [r for r in rows if keep(r)]
+        split = int(len(rs) * 0.6)
+        train, test = rs[:split], rs[split:]
+        scored = []
+        for cs_sec, sw in BOOK_GRID:
+            k = tune_key(name, cs_sec, sw)
+            tr = _stats([r["results"][k] for r in train if k in r["results"]])
+            te = _stats([r["results"][k] for r in test if k in r["results"]])
+            scored.append({"candle": cs_sec, "swing": sw, "train": tr, "test": te,
+                           "all": _stats([r["results"][k] for r in rs if k in r["results"]])})
+        default = next(x for x in scored if (x["candle"], x["swing"]) == (BOOK_CANDLE_SEC, BOOK_SWING_PCT))
+        ranked = sorted([x for x in scored if x["train"]["n"] >= 20],
+                        key=lambda x: (x["train"]["t"] if x["train"]["t"] not in (None, float("inf")) else
+                                       (1e9 if x["train"]["t"] == float("inf") else -1e9)), reverse=True)
+        best = ranked[0] if ranked else None
+        ok = bool(best and best["train"]["avg"] > 0 and best["test"]["n"] >= TUNE_MIN_TEST
+                  and best["test"]["avg"] > 0 and (best["test"]["t"] or 0) >= MIN_TEST_T
+                  and (default["test"]["avg"] is None or best["test"]["avg"] > default["test"]["avg"]))
+        chosen = best if ok else default
+        out[sid] = {"candle": chosen["candle"], "swing": chosen["swing"], "validated": ok,
+                    "result": chosen["all"], "tested": len(rs), "options": scored}
+    return out

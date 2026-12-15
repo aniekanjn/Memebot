@@ -1572,3 +1572,32 @@ def test_book_research_rows_and_setting(tmp_path):
     assert any(f["key"] == "BOOK_RULES" and f["value"] is True for f in first)
     ok, _ = app.apply_settings({"BOOK_RULES": "0"})
     assert ok and b.s.book_rules is False and "BOOK_RULES=0" in (tmp_path / ".env").read_text()
+
+
+def test_book_tuner_switches_only_when_proven(tmp_path):
+    import random
+    from math import exp
+    import insights
+    import bot as botmod
+    rng = random.Random(5)
+    rows = []
+    for k in range(600):
+        p, path = 1.0, []
+        for i in range(300):
+            p *= exp(rng.gauss(0, 0.04) - 0.0008)
+            path.append((i * 2, p, False, 30 * p ** 0.5 + 20))
+        sim = insights.simulate(path, 1.5, 1.0)
+        rows.append({"ts": k, "dev_sol": 1.5, "creator_n": 1, "feats": sim["feats"], "results": sim["results"]})
+    assert not any(v["validated"] for v in insights.tune_book(rows).values())        # noise: keep defaults
+    for r in rows:
+        for kk in list(r["results"]):
+            if kk.startswith("tb20_6|"):
+                r["results"][kk] += 0.12
+    tb = insights.tune_book(rows)
+    assert tb["launch_scalp"]["validated"] and (tb["launch_scalp"]["candle"], tb["launch_scalp"]["swing"]) == (20, 6)
+    b = botmod.Bot(S(db_path=str(tmp_path / "tune.db")))
+    _log_rows(b.store, rows)
+    rep = b.refresh_rule()
+    assert b.runners["launch_scalp"].settings().book_candle_sec == 20
+    assert b.runners["launch_scalp"].settings().book_swing_pct == 6
+    assert any(x["strategy"] == "Launch scalper" and x["validated"] for x in rep["book_tuning"])

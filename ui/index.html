@@ -618,7 +618,9 @@ function renderInsights(s) {
   }
   const table = (title, list, note) => list.some((x) => x.n) ? `<div class="row"><span class="t">${title}</span><span class="s">${note}</span></div>` +
     list.filter((x) => x.n).map((x) => `<div class="row"><span class="t" style="font-weight:500">${esc(x.label)}</span><span class="r num ${x.avg >= 0 ? "up" : "down"}">${pctTxt(x.avg)}</span><span class="s num">${pct(x.win)} won, ${x.n} launches</span></div>`).join("") : "";
-  $("insights").innerHTML = rows.join("") + table("Research signals", I.by_signal || [], "Result per trade, costs included. Unless a row says otherwise: sell at +30% or −30%, out after 5 min.") + table("By creator's buy", I.by_dev || [], "Result per trade with the current exits (+30%, −30%, 5 min)");
+  const tune = (I.book_tuning || []).length ? `<div class="row"><span class="t">Book pattern settings</span><span class="s">Each launch strategy tries 6 candle lengths and swing sizes on every recorded launch. It switches only when a setting is proven better on newer launches.</span></div>` +
+    I.book_tuning.map((b) => `<div class="row"><span class="t" style="font-weight:500">${esc(b.strategy)}</span><span class="r num ${b.result && b.result.n && b.result.avg >= 0 ? "up" : b.result && b.result.n ? "down" : ""}">${b.result && b.result.n ? pctTxt(b.result.avg) : "–"}</span><span class="s num">${b.candle} s candles, ${b.swing}% swing: ${b.validated ? "proven best" : "default, nothing better proven yet"}${b.result && b.result.n ? `. ${pct(b.result.win)} won over ${b.result.n} launches` : ""}</span></div>`).join("") : "";
+  $("insights").innerHTML = rows.join("") + tune + table("Research signals", I.by_signal || [], "Result per trade, costs included. Unless a row says otherwise: sell at +30% or −30%, out after 5 min.") + table("By creator's buy", I.by_dev || [], "Result per trade with the current exits (+30%, −30%, 5 min)");
 }
 
 function renderHistory(s) {
