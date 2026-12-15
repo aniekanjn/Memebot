@@ -41,7 +41,7 @@ EXIT_GRID = [(tp, sl, tr, h) for tp in TAKE_PROFITS for sl in STOP_LOSSES for tr
              if not (tp is None and tr is None)]   # no take-profit needs a trailing stop
 
 # exits scored on every launch for the app's signal rows, but not searched by the rule finder
-SCALP_EXIT = (1.07, 0.5, None, 300)      # Launch scalper: +7% / −50%, 5 min
+SCALP_EXIT = (1.07, 0.86, None, 300)     # Launch scalper: +7% / −14%, 5 min
 EXTRA_EXITS = [SCALP_EXIT]
 
 DEV_MINS = [0.3, 1.0]
@@ -193,7 +193,7 @@ def find_rule(rows: list[dict], min_train: int = 40, min_test: int = 25) -> dict
     signals = [
         ("Buy at once, out after 5 min (current)", lambda r: ck in r["results"], ck),
         ("Buy at once, out after 2 min (before)", lambda r: k2 in r["results"], k2),
-        ("Scalper: buy at once, +7% / −50%, 5 min", lambda r: kscalp in r["results"] and r["dev_sol"] >= 1.0, kscalp),
+        ("Scalper: buy at once, +7% / −14%, 5 min", lambda r: kscalp in r["results"] and r["dev_sol"] >= 1.0, kscalp),
         ("Wait 60 s, any coin", lambda r: k60 in r["results"], k60),
         ("Wait 60 s, creator did not dump", lambda r: k60 in r["results"] and not f60(r).get("dumped"), k60),
         ("Wait 60 s, no dump, let winners run (−15% stop, trailing 25%)",

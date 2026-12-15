@@ -1266,6 +1266,8 @@ def test_launch_scalper_takes_small_profit_fast():
     assert out == [(1.0, "take-profit 1.07x")]
     pos2 = Position(mint="SD", symbol="SD", entry_price=1.0, tokens=100, cost_sol=0.05, opened_at=0,
                     entry_liquidity_usd=0)
-    assert exit_actions(pos2, 0.65, 0, 20, s) == []                      # −35% would stop the sniper, not this
-    assert "stop-loss" in exit_actions(pos2, 0.49, 0, 30, s)[0][1]
-    assert "time stop" in exit_actions(pos2, 0.9, 0, 301, s)[0][1]
+    assert exit_actions(pos2, 0.88, 0, 20, s) == []                      # −12%: still holding
+    assert "stop-loss" in exit_actions(pos2, 0.85, 0, 30, s)[0][1]       # −15%: past the −14% stop
+    pos3 = Position(mint="SE", symbol="SE", entry_price=1.0, tokens=100, cost_sol=0.05, opened_at=0,
+                    entry_liquidity_usd=0)
+    assert "time stop" in exit_actions(pos3, 0.95, 0, 301, s)[0][1]
