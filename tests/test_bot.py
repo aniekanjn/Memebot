@@ -1271,3 +1271,21 @@ def test_launch_scalper_takes_small_profit_fast():
     pos3 = Position(mint="SE", symbol="SE", entry_price=1.0, tokens=100, cost_sol=0.05, opened_at=0,
                     entry_liquidity_usd=0)
     assert "time stop" in exit_actions(pos3, 0.95, 0, 301, s)[0][1]
+
+
+def test_app_data_stays_valid_json_with_one_recorded_launch(tmp_path):
+    import json
+    import insights
+    import bot as botmod
+    from server import App
+    b = botmod.Bot(S(db_path=str(tmp_path / "one.db")))
+    rows = [{"ts": 1, "dev_sol": 1.2, "creator_n": 1,
+             "feats": {"_v": insights.FORMAT, "60": {"above": 1, "inflow": 2, "dumped": False, "real": 25, "flow": 0.5}},
+             "results": {insights.exit_key(60, 1.15, 0.85, None, 300): 0.05}}]
+    _log_rows(b.store, rows)
+    b.refresh_rule()
+    app = App(b, env_path=str(tmp_path / ".env"))
+    status, ctype, payload = app._json(b.snapshot())
+    text = payload.decode()
+    assert "Infinity" not in text and "NaN" not in text
+    json.loads(text, parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)))

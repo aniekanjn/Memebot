@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import logging
 import os
 from urllib.parse import urlparse
@@ -72,6 +73,17 @@ def update_env_file(path: str, values: dict[str, str]) -> None:
         f.write("\n".join(lines) + "\n")
     os.replace(tmp, path)
 
+
+
+def _finite(x):
+    """Replace infinite or NaN numbers with None so the JSON stays valid."""
+    if isinstance(x, float):
+        return x if math.isfinite(x) else None
+    if isinstance(x, dict):
+        return {k: _finite(v) for k, v in x.items()}
+    if isinstance(x, (list, tuple)):
+        return [_finite(v) for v in x]
+    return x
 
 class App:
     def __init__(self, bot, host: str = "127.0.0.1", port: int = 8080, env_path: str = ".env"):
@@ -176,7 +188,8 @@ class App:
             writer.close()
 
     def _json(self, obj, status: int = 200):
-        return status, "application/json", json.dumps(obj, default=str).encode()
+        # browsers reject Infinity/NaN, which would leave the app stuck on "Connecting"
+        return status, "application/json", json.dumps(_finite(obj), default=str, allow_nan=False).encode()
 
     async def route(self, method: str, path: str, body: bytes):
         if method == "GET" and path in STATIC:
