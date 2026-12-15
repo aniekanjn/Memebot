@@ -27,9 +27,10 @@ from config import Settings
 from notify import Notifier
 from paper import PaperBroker
 from server import App
-from sources import FEED, DexScreener, RugCheck, graduations
+from sources import FEED, DexScreener, GeckoCandles, RugCheck, graduations
 from storage import Store
 import insights
+import patterns
 from launch import LaunchDesk, read_curves
 from shorts import ShortRunner
 from strategies import BY_ID, STRATEGIES, StrategySpec
@@ -129,6 +130,7 @@ class Bot:
     def __init__(self, s: Settings, session=None, state_path: str | None = None):
         self.s = s
         self.dex = DexScreener()
+        self.gecko = GeckoCandles()
         self.rug = RugCheck()
         self.notify = Notifier(s.telegram_bot_token, s.telegram_chat_id)
         self.runners: dict = {spec.id: self._make_runner(spec, s) for spec in STRATEGIES}
@@ -366,17 +368,29 @@ class Bot:
                     self._reject(w, reasons)
                     log.info("Rejected %s: %s", w.symbol, "; ".join(reasons))
                     continue
+            book = None
+            if r.settings().book_rules:
+                pool = pair.get("pairAddress") or ""
+                cs = await self.gecko.candles(pool) if pool else None
+                if cs is None:
+                    w.status = "Passed, but no chart available to check the book's patterns"
+                    continue
+                book = patterns.book_signal(cs, "long", r.settings().book_swing_pct_graduates)
+                if not book["ok"]:
+                    w.status = f"Passed, waiting for a pattern from the book: {book['why']}"
+                    continue
             self.store.log_check(w.mint, w.symbol, "market", True, [], strategy.pair_metrics(pair))
-            await self.open(r, w, pair, score)
+            await self.open(r, w, pair, score, book)
 
-    async def open(self, r: Runner, w: Watched, pair: dict, score: float):
+    async def open(self, r: Runner, w: Watched, pair: dict, score: float, book: dict | None = None):
         m = strategy.pair_metrics(pair)
         r.settings()  # keep the broker's settings current
         pos = r.broker.buy(w.mint, w.symbol, m["price_sol"], m["sol_usd"], m["liquidity_usd"])
         r.traded.add(w.mint)
         self.last_prices[w.mint] = m["price_sol"]
         self.store.log_trade(w.mint, w.symbol, "buy", pos.tokens, pos.entry_price, pos.cost_sol, 0.0,
-                             f"score {score:.1f}", strategy=r.spec.id)
+                             f"score {score:.1f}" + (f"; book: {book['pattern']} ({book['why']})" if book else ""),
+                             strategy=r.spec.id)
         self.save_state()
         await self.notify.send(
             f"PAPER BUY {w.symbol} ({r.spec.name})\n{pos.cost_sol:.3f} SOL, market cap ${m['mcap']:,.0f}\n"
@@ -499,11 +513,12 @@ class Bot:
                     await r.cycle(self)
             await asyncio.sleep(60)
 
-    async def open_short(self, r, coin: str, px: float):
+    async def open_short(self, r, coin: str, px: float, book: dict | None = None):
         s = r.broker.open(coin, px, time.time())
         r.traded.add(s.mint)
         self.store.log_trade(s.mint, s.symbol, "short", s.notional_usd / s.entry_px, s.entry_px, s.collateral_sol,
-                             0.0, f"24h down, funding paid to shorts; notional ${s.notional_usd:,.0f}",
+                             0.0, f"24h down, funding paid to shorts; notional ${s.notional_usd:,.0f}"
+                             + (f"; book: {book['pattern']} ({book['why']})" if book else ""),
                              strategy=r.spec.id)
         self.save_state()
         log.info("Paper short %s at %s ($%.0f)", coin, px, s.notional_usd)

@@ -26,6 +26,7 @@ import time
 from collections import deque
 
 from insights import DUMP_MIN_SOL, VIRTUAL_SOL_START, simulate
+import patterns
 from net import post_json
 
 log = logging.getLogger("launch")
@@ -85,6 +86,7 @@ class LaunchDesk:
         self.pending: dict[tuple[str, str], dict] = {}   # (strategy id, mint) -> launch waiting for a price
         self.curve_of: dict[str, str] = {}               # mint -> bonding curve account
         self.shadow: dict[str, dict] = {}                # mint -> recorded price path
+        self.prices: dict[str, list] = {}               # mint -> [(time, price)] for the book's candles
         self.seen = 0
         self.passed = 0
         self.skipped = 0
@@ -176,6 +178,13 @@ class LaunchDesk:
         self.status = "Live"
         now = time.time()
         sol_usd = bot.sol_usd or 0.0
+        for m in mints:
+            c = curves.get(self.curve_of.get(m, ""))
+            if c:
+                h = self.prices.setdefault(m, [])
+                h.append((now, c["price_sol"]))
+                if len(h) > 600:
+                    del h[:len(h) - 600]
 
         # 1. fill pending buys at the first price we can actually read
         for (sid, mint), ev in list(self.pending.items()):
@@ -246,6 +255,22 @@ class LaunchDesk:
             if rs.launch_max_above_pct is not None and above > rs.launch_max_above_pct:
                 entry["result"] = f"Skipped: already {above:+.0f}% above launch (limit {rs.launch_max_above_pct:g}%)"
                 continue
+            if rs.book_rules and not ev.get("_book"):
+                sig = self.book_check(mint, rs, now)
+                if sig["ok"]:
+                    # pattern found on this read: buy at the NEXT read, like a real order would
+                    ev["_book"] = sig
+                    self.pending[(sid, mint)] = ev
+                    entry["result"] = f"Book pattern: {sig['pattern']}. Buying…"
+                    continue
+                start = ev.setdefault("_book_wait", now)
+                if now - start < rs.book_wait_sec:
+                    ev["_confirmed"] = False          # the price must show it is rising again, too
+                    self.pending[(sid, mint)] = ev
+                    entry["result"] = f"Waiting for a pattern from the book: {sig['why']}"
+                else:
+                    entry["result"] = f"Skipped: no pattern from the book within {rs.book_wait_sec:g} s ({sig['why']})"
+                continue
             can, why = r.broker.can_open()
             if not can:
                 entry["result"] = f"Skipped: {why}"
@@ -263,8 +288,12 @@ class LaunchDesk:
             else:
                 entry["result"] = (f"Bought {now - ev['_decided']:.0f}s after launch, {above:+.0f}% above launch price"
                                    + (f", {inflow:+.1f} SOL flowed in" if rs.launch_delay_sec else ""))
+            book = ev.get("_book")
+            if book:
+                entry["result"] += f". Book: {book['pattern']} ({book['why']})"
             bot.store.log_trade(mint, pos.symbol, "buy", pos.tokens, pos.entry_price, pos.cost_sol, 0.0,
-                                f"dev bought {float(ev.get('solAmount') or 0):.2f} SOL, {above:+.0f}% above launch",
+                                f"dev bought {float(ev.get('solAmount') or 0):.2f} SOL, {above:+.0f}% above launch"
+                                + (f"; book: {book['pattern']}" if book else ""),
                                 strategy=r.spec.id)
             bot.save_state()
 
@@ -320,6 +349,8 @@ class LaunchDesk:
                 rising = len(sh["path"]) >= 2 and last[3] > sh["path"][-2][3]
                 if flow < (rs.launch_min_recent_flow or 0) or not rising:
                     continue
+                if rs.book_rules and not self.book_check(mint, rs, now)["ok"]:
+                    continue
                 can, why = r.broker.can_open()
                 if not can:
                     break
@@ -336,6 +367,14 @@ class LaunchDesk:
         for mint in list(self.curve_of):
             if mint not in live:
                 self.curve_of.pop(mint, None)
+        for mint in list(self.prices):
+            if mint not in live:
+                self.prices.pop(mint, None)
+
+    def book_check(self, mint: str, rs, now: float) -> dict:
+        """Is one of the book's buy patterns on this coin's chart (candles from our own price reads)?"""
+        cs = patterns.candles_from_points(self.prices.get(mint, []), rs.book_candle_sec, now)
+        return patterns.book_signal(cs, "long", rs.book_swing_pct)
 
     def _finish_shadow(self, bot, mint: str, sh: dict) -> None:
         self.shadow.pop(mint, None)

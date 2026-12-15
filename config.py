@@ -101,6 +101,13 @@ class Settings:
     launch_confirm_window_sec: float | None = None   # wait up to this long for the price to start rising
     launch_confirm_flow_sol: float = 0.5             # net SOL bought over the last launch_confirm_secs
     launch_confirm_secs: float = 6
+    # rules from "Candlesticks, Fibonacci, and Chart Pattern Trading Tools": no trade without one of its patterns
+    book_rules: bool = True
+    book_wait_sec: float = 120        # launch coins: how long to wait for a pattern before giving up
+    book_candle_sec: float = 10       # launch coins: candle length built from price reads
+    book_swing_pct: float = 10        # launch coins: smallest impulse wave that counts
+    book_swing_pct_graduates: float = 5   # 1-minute candles
+    book_swing_pct_shorts: float = 3      # 15-minute candles
     trail_activate_mult: float | None = None   # trailing stop switches on once price reaches entry x this
 
     # Paper-trading costs, per buy and per sell. Research measured 4-10% per round trip
@@ -152,6 +159,8 @@ class Settings:
         s.rug_liquidity_drop_pct = _f("RUG_LIQUIDITY_DROP_PCT", s.rug_liquidity_drop_pct)
         s.price_poll_sec = _i("PRICE_POLL_SEC", s.price_poll_sec)
         s.sim_fee_pct = _f("COST_PER_TRADE_PCT", s.sim_fee_pct)
+        s.book_rules = os.getenv("BOOK_RULES", "1").strip().lower() in ("1", "true", "yes", "on")
+        s.book_wait_sec = _f("BOOK_WAIT_SEC", s.book_wait_sec)
         for key, val in os.environ.items():
             if key.startswith("STRATEGY_"):
                 s.strategy_enabled[key[len("STRATEGY_"):].lower()] = val.strip().lower() in ("1", "true", "yes", "on")

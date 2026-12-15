@@ -211,6 +211,19 @@ class HyperliquidData:
         return avg
 
 
+async def hl_candles(coin: str, interval: str = "15m", hours: int = 48) -> list | None:
+    """Finished Hyperliquid candles, oldest first."""
+    import patterns
+    end = int(time.time() * 1000)
+    body = {"type": "candleSnapshot", "req": {"coin": coin, "interval": interval,
+                                               "startTime": end - hours * 3600 * 1000, "endTime": end}}
+    status, data = await post_json(INFO_URL, body, timeout=15)
+    if status != 200 or not isinstance(data, list):
+        return None
+    return [patterns.Candle(float(c["o"]), float(c["h"]), float(c["l"]), float(c["c"]))
+            for c in data if c.get("T", 0) < end]
+
+
 class ShortRunner:
     """Plugs the short strategy into the bot's leaderboard, like the other strategies."""
 
@@ -316,4 +329,15 @@ class ShortRunner:
             if not can:
                 self.status = f"Not shorting: {why}"
                 break
-            await bot.open_short(self, coin, px)
+            book = None
+            if self.base.book_rules:
+                import patterns
+                cs = await hl_candles(coin)
+                book = patterns.book_signal(cs or [], "short", self.base.book_swing_pct_shorts)
+                if not book["ok"]:
+                    for wd in self.watch:
+                        if wd["coin"] == coin:
+                            wd["ok"] = False
+                            wd["reasons"] = [f"waiting for a pattern from the book: {book['why']}"]
+                    continue
+            await bot.open_short(self, coin, px, book)

@@ -246,7 +246,8 @@ def test_full_bot_cycle_with_fake_market(monkeypatch):
     monkeypatch.setattr(botmod, "graduations", fake_graduations)
 
     db = tempfile.mktemp(suffix=".db")
-    s = S(watch_delay_sec=0, recheck_every_sec=0.01, price_poll_sec=0.01, db_path=db, sim_fee_pct=1.0)
+    s = S(watch_delay_sec=0, recheck_every_sec=0.01, price_poll_sec=0.01, db_path=db, sim_fee_pct=1.0,
+          book_rules=False)
 
     async def run():
         b = botmod.Bot(s, session=None)
@@ -610,6 +611,7 @@ def test_strategies_trade_separately(monkeypatch, tmp_path):
     monkeypatch.setattr(botmod, "RugCheck", FakeRug)
     s = S(db_path=str(tmp_path / "lab.db"))
     s.strategy_enabled = {"survivor_day": False}
+    s.book_rules = False          # this test is about separate accounts
     b = botmod.Bot(s)
     now = time.time()
     b.watchlist["NEW"] = botmod.Watched(mint="NEW", graduated_at=now - 5 * 60)     # fresh: graduate only
@@ -871,7 +873,7 @@ def test_short_strategy_cycle(monkeypatch, tmp_path):
         async def avg_3d(self, coin):
             return 1.08
 
-    s = S(db_path=str(tmp_path / "sh.db"))
+    s = S(db_path=str(tmp_path / "sh.db"), book_rules=False)
     b = botmod.Bot(s)
     r = b.runners["short_memes"]
     r.data = FakeHL()
@@ -945,6 +947,7 @@ def test_launch_sniper_trades(monkeypatch, tmp_path):
     monkeypatch.setattr(launchmod, "read_curves", fake_read)
     b = botmod.Bot(S(db_path=str(tmp_path / "l.db")))
     b.sol_usd = 100.0
+    b.s.book_rules = False      # this test is about other rules
     r = b.runners["launch"]
     b.on_new_token(_launch_ev(dev=0.2, mint="SMALL"))      # creator bought too little
     b.on_new_token(_launch_ev())
@@ -976,6 +979,7 @@ def test_launch_time_stop_graduation_and_missed(monkeypatch, tmp_path):
     monkeypatch.setattr(launchmod, "read_curves", fake_read)
     b = botmod.Bot(S(db_path=str(tmp_path / "t.db")))
     b.sol_usd = 100.0
+    b.s.book_rules = False      # this test is about other rules
     r, d = b.runners["launch"], b.launch_desk
     curves["CURVE_A"] = {"price_sol": 3e-8, "v_sol": 30.0, "real_sol": 1, "complete": False, "mcap_sol": 30}
     b.on_new_token(_launch_ev("A"))
@@ -1150,6 +1154,7 @@ def test_first_minute_survivor_strategy(monkeypatch, tmp_path):
     monkeypatch.setattr(launchmod, "read_curves", fake_read)
     b = botmod.Bot(S(db_path=str(tmp_path / "sv.db")))
     b.sol_usd = 100.0
+    b.s.book_rules = False      # this test is about other rules
     b.s.strategy_enabled = {"launch": False, "launch_learned": False, "launch_runner": False, "launch_momentum": False, "launch_scalp": False}
     r, d = b.runners["launch_survivor"], b.launch_desk
 
@@ -1228,6 +1233,7 @@ def test_launch_momentum_buys_mid_curve_on_buying_pressure(monkeypatch, tmp_path
     monkeypatch.setattr(launchmod, "read_curves", fake_read)
     b = botmod.Bot(S(db_path=str(tmp_path / "mo.db")))
     b.sol_usd = 100.0
+    b.s.book_rules = False      # this test is about other rules
     b.s.strategy_enabled = {k: k == "launch_momentum" for k in ("launch", "launch_survivor", "launch_learned",
                                                                  "launch_runner", "launch_momentum", "launch_scalp")}
     r, d = b.runners["launch_momentum"], b.launch_desk
@@ -1336,6 +1342,7 @@ def test_scalper_waits_until_the_price_rises(monkeypatch, tmp_path):
     monkeypatch.setattr(launchmod, "read_curves", fake_read)
     b = botmod.Bot(S(db_path=str(tmp_path / "sc.db")))
     b.sol_usd = 100.0
+    b.s.book_rules = False      # this test is about other rules
     b.s.strategy_enabled = {k: k == "launch_scalp" for k in ("launch", "launch_survivor", "launch_learned",
                                                               "launch_runner", "launch_momentum", "launch_scalp")}
     r, d = b.runners["launch_scalp"], b.launch_desk
@@ -1362,7 +1369,7 @@ def test_scalper_waits_until_the_price_rises(monkeypatch, tmp_path):
     assert "UP" in r.broker.positions and "while rising" in d.recent[0]["result"]
 
     launch("FLAT")
-    for _ in range(31):                                                  # 62 s of nothing
+    for _ in range(91):                                                  # 182 s of nothing
         tick("FLAT", 31.0)
     assert ("launch_scalp", "FLAT") not in d.pending and "FLAT" not in r.broker.positions
     assert "never started rising" in d.recent[0]["result"]
@@ -1390,3 +1397,178 @@ def test_momentum_entry_is_replayed_with_each_exit():
     assert r[keys[3]] > r[keys[0]] > r[keys[2]] > 0          # steady rise: bigger target earns more
     rep = insights.find_rule([{"ts": 1, "dev_sol": 1, "creator_n": 1, "feats": {"_v": insights.FORMAT}, "results": r}])
     assert [x["label"] for x in rep["by_signal"] if x["label"].startswith("Launch momentum")][0].endswith("6 min")
+
+
+
+# ---------- rules from "Candlesticks, Fibonacci, and Chart Pattern Trading Tools" ----------
+def _cs(seq):
+    from patterns import Candle
+    out, prev = [], seq[0]
+    for p in seq[1:]:
+        out.append(Candle(prev, max(prev, p), min(prev, p), p))
+        prev = p
+    return out
+
+
+def test_book_fibonacci_correction_needs_the_entry_rule():
+    from patterns import Candle, book_signal
+    C = Candle
+    cs = [C(100, 101, 99, 100), C(100, 110, 100, 109), C(109, 120, 108, 119), C(119, 130, 118, 129),
+          C(129, 129, 120, 121), C(121, 122, 112, 113), C(113, 113.5, 111, 112)]
+    assert not book_signal(cs, "long", 10)["ok"]                            # 61.8% reached, no breakout yet
+    sig = book_signal(cs + [C(112, 116, 111.5, 115.8)], "long", 10)          # breaks the previous candle's high
+    assert sig["ok"] and sig["pattern"] == "61.8% Fibonacci correction" and sig["stop"] == 111
+    broken = cs[:5] + [C(121, 122, 98, 99), C(99, 100, 97, 98), C(98, 103, 97, 102)]
+    assert not book_signal(broken, "long", 10)["ok"]                         # fell below the impulse start
+
+
+def test_book_chart_patterns_and_vetoes():
+    from patterns import book_signal, swings
+    assert book_signal(_cs([100, 90, 105, 95, 110, 100, 112, 104, 115]), "long", 5)["pattern"] == "three rising valleys"
+    assert book_signal(_cs([100, 110, 90, 104, 91, 108]), "long", 5)["pattern"] == "double bottom"
+    assert book_signal(_cs([100, 120, 105, 118, 100, 115, 101, 96]), "short", 5)["pattern"] == "three falling peaks"
+    assert [p[2] for p in swings(_cs([100, 90, 105, 95, 110, 100]), 5)] == ["H", "L", "H", "L", "H", "L"]
+    veto = book_signal(_cs([100, 105, 110, 112, 113, 105]), "long", 5)        # big black candle after a rise
+    assert not veto["ok"]
+    assert not book_signal(_cs([100, 101, 100, 101]), "long", 5)["ok"]       # too few candles
+
+
+def test_launch_buys_only_with_a_book_pattern(monkeypatch, tmp_path):
+    import bot as botmod
+    import launch as launchmod
+    curves = {}
+
+    async def fake_read(keys):
+        return {k: dict(curves[k]) for k in keys if k in curves}
+
+    monkeypatch.setattr(launchmod, "read_curves", fake_read)
+    clock = [1000.0]
+    monkeypatch.setattr(launchmod.time, "time", lambda: clock[0])
+    b = botmod.Bot(S(db_path=str(tmp_path / "bk.db")))
+    b.sol_usd = 100.0
+    b.s.strategy_enabled = {k: k == "launch" for k in ("launch", "launch_survivor", "launch_learned",
+                                                       "launch_momentum", "launch_scalp")}
+    r, d = b.runners["launch"], b.launch_desk
+    b.on_new_token(_launch_ev("BK", dev=1.5))
+    curves["CURVE_BK"] = {"price_sol": 1e-8, "v_sol": 31.0, "real_sol": 1, "complete": False, "mcap_sol": 30}
+
+    def tick(price):
+        clock[0] += 2
+        curves["CURVE_BK"]["price_sol"] = price * 1e-8
+        asyncio.run(d.cycle(b, b.launch_runners()))
+
+    # 10 s candles from 2 s reads: impulse 100 -> 130, a 61.8% correction to ~111, then a break higher
+    for p in [100] * 5 + [110] * 5 + [120] * 5 + [130] * 5 + [121] * 5 + [113] * 5 + [111.5] * 5:
+        tick(p)
+        assert not r.broker.positions
+    assert "Waiting for a pattern from the book" in d.recent[0]["result"]
+    for p in [116] * 5:
+        tick(p)
+    tick(116)
+    tick(117)                                                            # buys at the read after the pattern
+    assert "BK" in r.broker.positions
+    assert "Book: 61.8% Fibonacci correction" in d.recent[0]["result"]
+
+
+
+def test_shorts_need_a_bearish_book_pattern(monkeypatch, tmp_path):
+    import bot as botmod
+    import shorts as shortsmod
+
+    class FakeHL:
+        async def markets(self):
+            return {"SOL": _ctx(px=100, prev=100), "WIF": _ctx(px=1.0, prev=1.1)}
+
+        async def avg_3d(self, coin):
+            return 1.08
+
+    chart = {"cs": _cs([100, 105, 102, 104, 103, 104])}                    # sideways: no pattern
+
+    async def fake_candles(coin, interval="15m", hours=48):
+        return chart["cs"]
+
+    monkeypatch.setattr(shortsmod, "hl_candles", fake_candles)
+    b = botmod.Bot(S(db_path=str(tmp_path / "sb.db")))
+    r = b.runners["short_memes"]
+    r.data = FakeHL()
+    asyncio.run(r.cycle(b))
+    assert not r.broker.positions
+    assert "waiting for a pattern from the book" in [w for w in r.watch if w["coin"] == "WIF"][0]["reasons"][0]
+    chart["cs"] = _cs([100, 120, 105, 118, 100, 115, 101, 96])                # three falling peaks
+    asyncio.run(r.cycle(b))
+    assert set(r.broker.positions) == {"WIF"}
+    row = b.store.db.execute("SELECT reason FROM trades").fetchone()
+    assert "book: three falling peaks" in row[0]
+
+
+def test_graduates_need_a_book_pattern(monkeypatch, tmp_path):
+    import bot as botmod
+
+    class FakeDex:
+        def __init__(self, *_):
+            pass
+
+        async def pairs(self, mints):
+            out = {}
+            for m in mints:
+                p = _pair_full(mcap=250_000, liq=40_000)
+                p["baseToken"] = {"address": m, "symbol": m}
+                p["pairAddress"] = "POOL_" + m
+                out[m] = [p]
+            return out
+
+    class FakeRug:
+        def __init__(self, *_):
+            pass
+
+        async def report(self, mint):
+            return clean_report()
+
+    chart = {"cs": _cs([100, 101, 100, 101, 100, 101])}                     # flat: no pattern
+    asked = []
+
+    class FakeGecko:
+        async def candles(self, pool):
+            asked.append(pool)
+            return chart["cs"]
+
+    monkeypatch.setattr(botmod, "DexScreener", FakeDex)
+    monkeypatch.setattr(botmod, "RugCheck", FakeRug)
+    s = S(db_path=str(tmp_path / "gb.db"))
+    s.strategy_enabled = {"graduate": False, "survivor_day": False}
+    b = botmod.Bot(s)
+    b.gecko = FakeGecko()
+    b.watchlist["OLD"] = botmod.Watched(mint="OLD", graduated_at=time.time() - 40 * 60)
+    asyncio.run(b.scan_once())
+    assert not b.runners["survivor"].broker.positions and asked == ["POOL_OLD"]
+    assert "waiting for a pattern from the book" in b.watchlist["OLD"].status
+    chart["cs"] = _cs([100, 110, 90, 104, 91, 108])                           # double bottom
+    b.watchlist["OLD"].next_check = 0
+    asyncio.run(b.scan_once())
+    assert set(b.runners["survivor"].broker.positions) == {"OLD"}
+    reason = b.store.db.execute("SELECT reason FROM trades").fetchone()[0]
+    assert "book: double bottom" in reason
+
+
+
+def test_book_research_rows_and_setting(tmp_path):
+    import insights
+    import bot as botmod
+    from server import App
+    # impulse 1.0 -> 1.3 over 40 s, 61.8% correction, then a strong second leg
+    prices = [1.0] * 5 + [1.1] * 5 + [1.2] * 5 + [1.3] * 5 + [1.21] * 5 + [1.13] * 5 + [1.115] * 5 + [1.16] * 5 \
+        + [1.25] * 5 + [1.40] * 20
+    path = [(i * 2, p, False, 30 * p ** 0.5 + 20) for i, p in enumerate(prices)]
+    r = insights.simulate(path, 1.5, 1.0)["results"]
+    k = insights.exit_key("book", *insights.SCALP_EXIT)
+    assert k in r and r[k] > 0                                     # bought after the pattern, sold at +14%
+    rep = insights.find_rule([{"ts": 1, "dev_sol": 1.5, "creator_n": 1, "feats": {"_v": insights.FORMAT},
+                               "results": r}])
+    labels = [x["label"] for x in rep["by_signal"]]
+    assert "Book pattern only, any coin: +14% / −21%, 5 min" in labels
+    b = botmod.Bot(S(db_path=str(tmp_path / "set.db")))
+    app = App(b, env_path=str(tmp_path / ".env"))
+    first = app.settings_payload()
+    assert any(f["key"] == "BOOK_RULES" and f["value"] is True for f in first)
+    ok, _ = app.apply_settings({"BOOK_RULES": "0"})
+    assert ok and b.s.book_rules is False and "BOOK_RULES=0" in (tmp_path / ".env").read_text()

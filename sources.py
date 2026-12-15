@@ -117,3 +117,32 @@ class RugCheck:
             return {}
         self.cache[mint] = (time.time(), data)
         return data
+
+
+GECKO_OHLCV = "https://api.geckoterminal.com/api/v2/networks/solana/pools/{pool}/ohlcv/minute?aggregate=1&limit=100"
+
+
+class GeckoCandles:
+    """1-minute candles for a pool from GeckoTerminal (free, about 30 requests a minute)."""
+
+    def __init__(self):
+        self.limiter = RateLimiter(25)
+        self.cache: dict[str, tuple[float, list]] = {}
+
+    async def candles(self, pool: str) -> list | None:
+        import patterns
+        hit = self.cache.get(pool)
+        if hit and time.time() - hit[0] < 55:
+            return hit[1]
+        await self.limiter.wait()
+        status, data = await get_json(GECKO_OHLCV.format(pool=pool), timeout=15)
+        try:
+            rows = data["data"]["attributes"]["ohlcv_list"]
+        except (TypeError, KeyError):
+            log.warning("GeckoTerminal candles unavailable (status %s)", status)
+            return None
+        rows = sorted(rows, key=lambda r: r[0])
+        now_min = int(time.time() // 60) * 60
+        cs = [patterns.Candle(float(r[1]), float(r[2]), float(r[3]), float(r[4])) for r in rows if r[0] < now_min]
+        self.cache[pool] = (time.time(), cs)       # only finished minutes are kept
+        return cs

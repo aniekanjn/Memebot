@@ -69,6 +69,50 @@ def exit_key(delay: int, tp, sl: float, trail, hold: int) -> str:
     return f"{delay}|{'-' if tp is None else f'{tp:g}'}|{sl:g}|{'-' if trail is None else f'{trail:g}'}|{hold}"
 
 
+BOOK_CANDLE_SEC, BOOK_SWING_PCT = 10, 10       # same as the live launch strategies
+
+
+def _book_ok_at(path: list[tuple]):
+    """book_ok(i): would the book's rules allow a buy at read i? Checked on finished 10 s candles,
+    re-evaluated once per new candle (as the live bot does in effect)."""
+    import patterns
+    pts = [(pt[0], pt[1]) for pt in path]
+    cache: dict[int, bool] = {}
+
+    def ok(i: int) -> bool:
+        k = int((path[i][0] - path[0][0]) // BOOK_CANDLE_SEC)
+        if k not in cache:
+            cs = patterns.candles_from_points(pts[:i + 1], BOOK_CANDLE_SEC, path[i][0])
+            cache[k] = patterns.book_signal(cs, "long", BOOK_SWING_PCT)["ok"]
+        return cache[k]
+    return ok
+
+
+def _first(path: list[tuple], cond, until: float) -> int | None:
+    """Index of the read after the first read meeting cond (the order fills a read later)."""
+    for i in range(1, len(path) - 1):
+        if path[i][0] > until or path[i][2]:
+            return None
+        if cond(i):
+            nxt = i + 1
+            return nxt if nxt < len(path) - 1 and not path[nxt][2] else None
+    return None
+
+
+def _rising_at(path: list[tuple], i: int) -> bool:
+    t = path[i][0]
+    win = [pt for pt in path[:i + 1] if pt[0] >= t - RISE_SECS - 0.5]
+    return _v(path[i]) - _v(win[0]) >= RISE_FLOW and _v(path[i]) > _v(path[i - 1])
+
+
+def _momentum_at(path: list[tuple], i: int) -> bool:
+    t, v = path[i][0], _v(path[i])
+    if t < 60 or not (19 <= v - VIRTUAL_SOL_START <= 80):
+        return False
+    win = [pt for pt in path[:i + 1] if pt[0] >= t - 10]
+    return v - _v(win[0]) >= 0.25 and v > _v(path[i - 1])
+
+
 def _rise_index(path: list[tuple]) -> int | None:
     """Where the scalper would buy: the read AFTER the first one (within 60 s) showing net buying of
     0.5+ SOL over the last 6 s and a higher price than the read before."""
@@ -151,6 +195,19 @@ def simulate(path: list[tuple], dev_sol: float, launch_px: float) -> dict:
         ex = [e for e, _ in MOMO_EXITS]
         for e, r in _exits_from(path, mi, ex).items():
             results[exit_key("mom", *e)] = r
+    # the book's rules: buy only on one of its patterns (alone, and on top of the scalper / momentum entries)
+    book_ok = _book_ok_at(path)
+    bi = _first(path, book_ok, 300)
+    if bi is not None:
+        for e, r in _exits_from(path, bi, [SCALP_EXIT, MOMO_EXITS[0][0]]).items():
+            results[exit_key("book", *e)] = r
+    rbi = _first(path, lambda i: _rising_at(path, i) and book_ok(i), 180)
+    if rbi is not None:
+        results[exit_key("risebook", *SCALP_EXIT)] = _exits_from(path, rbi, [SCALP_EXIT])[SCALP_EXIT]
+    mbi = _first(path, lambda i: _momentum_at(path, i) and book_ok(i), 300)
+    if mbi is not None:
+        e = MOMO_EXITS[0][0]
+        results[exit_key("mombook", *e)] = _exits_from(path, mbi, [e])[e]
     ri = _rise_index(path)
     if ri is not None:
         results[exit_key("rise", *SCALP_EXIT)] = _exits_from(path, ri, [SCALP_EXIT])[SCALP_EXIT]
@@ -253,6 +310,15 @@ def find_rule(rows: list[dict], min_train: int = 40, min_test: int = 25) -> dict
         ("Creator's first launch today", lambda r: ck in r["results"] and r["creator_n"] <= 1, ck),
         ("Creator launched 2+ today", lambda r: ck in r["results"] and r["creator_n"] > 1, ck),
         ("Creator buy over 2 SOL", lambda r: ck in r["results"] and r["dev_sol"] > 2, ck),
+    ]
+    kb_s, kb_m = exit_key("book", *SCALP_EXIT), exit_key("book", *MOMO_EXITS[0][0])
+    krb, kmb = exit_key("risebook", *SCALP_EXIT), exit_key("mombook", *MOMO_EXITS[0][0])
+    signals += [
+        ("Book pattern only, any coin: +14% / −21%, 5 min", lambda r: kb_s in r["results"], kb_s),
+        ("Book pattern only, any coin: +8% / −18%, 6 min", lambda r: kb_m in r["results"], kb_m),
+        ("Scalper with book pattern: +14% / −21%, 5 min",
+         lambda r: krb in r["results"] and r["dev_sol"] >= 1.0, krb),
+        ("Launch momentum with book pattern: +8% / −18%, 6 min", lambda r: kmb in r["results"], kmb),
     ]
     for e, lab in MOMO_EXITS:
         km = exit_key("mom", *e)
