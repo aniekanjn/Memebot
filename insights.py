@@ -37,7 +37,7 @@ INFLOW_MINS = [None, 1.0]       # SOL added to the curve between first price and
 NO_DUMPS = [False, True]
 ABOVE_MAXES = [None, 25.0]
 
-CURRENT_RULE = (0, 1.3, 0.7, 120)   # what the Launch sniper uses now: delay, tp, sl, hold
+CURRENT_RULE = (0, 1.3, 0.7, 300)   # what the Launch sniper uses now: delay, tp, sl, hold
 DUMP_MIN_SOL = 0.5
 
 
@@ -154,9 +154,11 @@ def find_rule(rows: list[dict], min_train: int = 40, min_test: int = 25) -> dict
         report["by_dev"].append({"label": label, **_stats([r["results"][ck] for r in rows
                                                           if lo <= r["dev_sol"] < hi and ck in r["results"]])})
     # what waiting a minute and the research signals do (same exits, bought 60 s in)
-    k60 = exit_key(60, 1.3, 0.7, 120)
+    k60 = exit_key(60, 1.3, 0.7, 300)
+    k2 = exit_key(0, 1.3, 0.7, 120)
     signals = [
-        ("Buy at once (current)", lambda r: ck in r["results"], ck),
+        ("Buy at once, out after 5 min (current)", lambda r: ck in r["results"], ck),
+        ("Buy at once, out after 2 min (before)", lambda r: k2 in r["results"], k2),
         ("Wait 60 s, any coin", lambda r: k60 in r["results"], k60),
         ("Wait 60 s, creator did not dump", lambda r: k60 in r["results"] and not r["feats"]["60"]["dumped"], k60),
         ("Wait 60 s, 1+ SOL still flowing in", lambda r: k60 in r["results"] and r["feats"]["60"]["inflow"] >= 1, k60),

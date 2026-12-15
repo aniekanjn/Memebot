@@ -84,20 +84,20 @@ STRATEGIES: list[StrategySpec] = [
     StrategySpec(
         id="launch",
         name="Launch sniper",
-        summary="Buys brand-new Pump.fun coins seconds after launch when the creator bought at least 1 SOL. Sells at +30% or −30%, and always after 2 minutes.",
-        evidence="From one published replay of a single hour (+40 SOL on 1,034 trades, best of 270 settings). Likely over-fitted; most launches are rugs and faster bots get there first.",
+        summary="Buys brand-new Pump.fun coins seconds after launch when the creator bought at least 1 SOL. Sells at +30% or −30%, and always after 5 minutes.",
+        evidence="Based on a published replay of a single hour (+40 SOL on 1,034 trades, best of 270 settings), with the hold time raised from 2 to 5 minutes at your request. Likely over-fitted; most launches are rugs and faster bots get there first.",
         kind="launch",
         overrides={
             "position_size_pct": 1.0, "max_open_positions": 10,
             "stop_loss_pct": 30, "take_profits": [(1.3, 1.0)],
-            "time_stop_min": 2, "time_stop_min_gain_pct": 100000,   # always out after 2 minutes
+            "time_stop_min": 5, "time_stop_min_gain_pct": 100000,   # always out after 5 minutes
             "rug_liquidity_drop_pct": 60, "sim_fee_pct": 3.0,         # Pump.fun fee + slippage + tip
         },
     ),
     StrategySpec(
         id="launch_survivor",
         name="Launch, first-minute survivors",
-        summary="Waits 60 seconds after launch. Buys only if the creator has not dumped, 1+ SOL is still flowing in, the creator bought 0.3–2 SOL and has no other launch today. Sells at +30% or −30%, or after 2 minutes.",
+        summary="Waits 60 seconds after launch. Buys only if the creator has not dumped, 1+ SOL is still flowing in, the creator bought 0.3–2 SOL and has no other launch today. Sells at +30% or −30%, or after 5 minutes.",
         evidence="Research: 53.6% of creators sell within 60 s; big creator buys go with insider bundles (74.6% of heavily bundled launches rugged); serial launchers graduate 0.5% of coins. Not yet proven to profit.",
         kind="launch",
         overrides={
@@ -105,7 +105,7 @@ STRATEGIES: list[StrategySpec] = [
             "launch_max_creator_launches": 1, "launch_min_inflow_sol": 1.0, "launch_require_no_dump": True,
             "position_size_pct": 1.0, "max_open_positions": 10,
             "stop_loss_pct": 30, "take_profits": [(1.3, 1.0)],
-            "time_stop_min": 2, "time_stop_min_gain_pct": 100000,
+            "time_stop_min": 5, "time_stop_min_gain_pct": 100000,
             "rug_liquidity_drop_pct": 60, "sim_fee_pct": 3.0,
         },
     ),

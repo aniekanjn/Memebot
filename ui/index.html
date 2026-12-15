@@ -606,7 +606,7 @@ function renderInsights(s) {
   } else if (I.needed) {
     rows.push(`<div class="row"><span class="t">Not enough launches yet</span><span class="s num">About ${I.needed} more needed before rules can be tested fairly.</span></div>`);
   }
-  const table = (title, list) => list.some((x) => x.n) ? `<div class="row"><span class="t">${title}</span><span class="s">Result per trade with the current exits (+30%, −30%, 2 min)</span></div>` +
+  const table = (title, list) => list.some((x) => x.n) ? `<div class="row"><span class="t">${title}</span><span class="s">Result per trade with the current exits (+30%, −30%, 5 min)</span></div>` +
     list.filter((x) => x.n).map((x) => `<div class="row"><span class="t" style="font-weight:500">${esc(x.label)}</span><span class="r num ${x.avg >= 0 ? "up" : "down"}">${pctTxt(x.avg)}</span><span class="s num">${pct(x.win)} won, ${x.n} launches</span></div>`).join("") : "";
   $("insights").innerHTML = rows.join("") + table("Research signals", I.by_signal || []) + table("By creator's buy", I.by_dev || []);
 }

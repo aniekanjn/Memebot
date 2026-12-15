@@ -947,7 +947,10 @@ def test_launch_time_stop_graduation_and_missed(monkeypatch, tmp_path):
     b.on_new_token(_launch_ev("A"))
     asyncio.run(d.cycle(b, [r]))
     pos = r.broker.positions["A"]
-    pos.opened_at -= 121                                         # two minutes pass, price flat
+    pos.opened_at -= 121                                         # two minutes: now kept
+    asyncio.run(d.cycle(b, [r]))
+    assert "A" in r.broker.positions
+    pos.opened_at -= 180                                         # five minutes pass, price flat
     asyncio.run(d.cycle(b, [r]))
     assert "A" not in r.broker.positions
     assert "time stop" in b.store.db.execute("SELECT reason FROM trades WHERE side='sell'").fetchone()[0]
