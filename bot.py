@@ -29,6 +29,7 @@ from paper import PaperBroker
 from server import App
 from sources import FEED, DexScreener, RugCheck, graduations
 from storage import Store
+from launch import LaunchDesk, read_curves
 from shorts import ShortRunner
 from strategies import BY_ID, STRATEGIES, StrategySpec
 from updater import Updater
@@ -133,6 +134,7 @@ class Bot:
         self.sol_usd = 0.0
         self.paused = False
         self.started_at = time.time()
+        self.launch_desk = LaunchDesk()
         self.dead_dropped = 0
         self.dead_day = time.strftime("%Y-%m-%d")
         self.updater = Updater(s.update_repo, s.update_branch, s.auto_update, s.update_check_min)
@@ -145,6 +147,9 @@ class Bot:
 
     def spot_runners(self) -> list:
         return [r for r in self.runners.values() if r.spec.kind == "spot"]
+
+    def launch_runners(self) -> list:
+        return [r for r in self.runners.values() if r.spec.kind == "launch"]
 
     def short_runners(self) -> list:
         return [r for r in self.runners.values() if r.spec.kind == "perp_short"]
@@ -171,6 +176,8 @@ class Bot:
             "watchlist": [asdict(w) for w in self.watchlist.values() if not w.rejected],
             "rejections": list(self.rejections),
             "dead": [self.dead_day, self.dead_dropped],
+            "launch_curves": {m: k for m, k in self.launch_desk.curve_of.items()
+                              if any(m in r.broker.positions for r in self.launch_runners())},
             "saved_at": time.time(),
         }
         tmp = self.state_path + ".tmp"
@@ -202,6 +209,7 @@ class Bot:
                     w.next_check = 0.0  # check again straight away
                     self.watchlist[w.mint] = w
             self.rejections = deque(st.get("rejections", []), maxlen=30)
+            self.launch_desk.curve_of.update(st.get("launch_curves", {}))
             if st.get("dead"):
                 self.dead_day, self.dead_dropped = st["dead"]
             self.last_prices = st.get("last_prices", {})
@@ -217,6 +225,7 @@ class Bot:
         for sid, spec in BY_ID.items():
             self.runners[sid] = self._make_runner(spec, self.s)
         self.watchlist.clear()
+        self.launch_desk = LaunchDesk()
         self.rejections.clear()
         self.last_prices.clear()
         self.store.db.execute("DELETE FROM trades")
@@ -239,8 +248,13 @@ class Bot:
         return min(starts)
 
     # ---------- 1. discovery ----------
+    def on_new_token(self, ev: dict):
+        for r in self.launch_runners():
+            self.launch_desk.consider(ev, r, self.paused)
+
     async def listen(self):
-        async for event in graduations():
+        on_create = self.on_new_token if self.launch_runners() else None
+        async for event in graduations(on_create=on_create):
             mint = event["mint"]
             if mint in self.watchlist:
                 continue
@@ -408,12 +422,24 @@ class Bot:
             return False, "That trade is already closed."
         runner = None
         for r in self.runners.values():
-            if mint in r.broker.positions and (strategy_id in (None, "", r.spec.id)):
+            if r.spec.kind != "perp_short" and mint in r.broker.positions and (strategy_id in (None, "", r.spec.id)):
                 runner = r
                 break
         if not runner:
             return False, "That trade is already closed."
         pos = runner.broker.positions[mint]
+        if runner.spec.kind == "launch":
+            key = self.launch_desk.curve_of.get(mint)
+            try:
+                c = (await read_curves([key])).get(key) if key else None
+            except Exception:
+                c = None
+            if not c:
+                return False, "No price right now. Try again in a few seconds."
+            su = self.sol_usd or 1.0
+            m = {"price_sol": c["price_sol"], "sol_usd": su, "liquidity_usd": 2 * c["v_sol"] * su}
+            await self._sell(runner, pos, 1.0, m, "sold by you")
+            return True, f"Sold {pos.symbol}"
         pairs = await self.dex.pairs([mint])
         pair = strategy.pick_sol_pair(pairs.get(mint, []))
         if not pair:
@@ -421,6 +447,14 @@ class Bot:
         m = strategy.pair_metrics(pair)
         await self._sell(runner, pos, 1.0, m, "sold by you")
         return True, f"Sold {pos.symbol}"
+
+    # ---------- 3a. launch sniper ----------
+    async def launch_loop(self):
+        while True:
+            await asyncio.sleep(2)
+            for r in self.launch_runners():
+                if r.enabled or r.broker.positions:
+                    await self.launch_desk.cycle(self, r)
 
     # ---------- 3b. meme coin futures shorts ----------
     async def shorts_loop(self):
@@ -495,7 +529,7 @@ class Bot:
                 max_pos = r.rules.max_open
             else:
                 max_pos = rs.max_open_positions
-            for p in (b.positions.values() if r.spec.kind == "spot" else []):
+            for p in (b.positions.values() if r.spec.kind in ("spot", "launch") else []):
                 price = self.last_prices.get(p.mint, p.entry_price)
                 value = p.tokens * price
                 positions.append({
@@ -538,6 +572,7 @@ class Bot:
             "stats": report.summarize(self.s.db_path),
             "log": list(LOG_BUFFER.lines)[-60:],
             "update": self.updater.info(),
+            "launch": self.launch_desk.info(),
             "short_watch": short_watch,
             "short_status": short_status,
         }
@@ -549,7 +584,7 @@ class Bot:
         await self.notify.send(f"Bot version {self.updater.local} started in PAPER mode. Testing: {names}")
         try:
             await asyncio.gather(self.listen(), self.scan(), self.manage(), self.status(), self.track_equity(),
-                                 self.shorts_loop(), self.updater.loop())
+                                 self.shorts_loop(), self.launch_loop(), self.updater.loop())
         finally:
             self.save_state()  # also save when you stop the bot with Ctrl+C
             log.info("Saved %d coin(s) on the watchlist", len(self.watchlist))

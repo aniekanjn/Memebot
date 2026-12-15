@@ -33,7 +33,8 @@ class RateLimiter:
             self._last = time.monotonic()
 
 
-async def graduations(url: str = PUMPPORTAL_WS, idle_timeout: float = 60, ping_every: float = 15) -> AsyncIterator[dict]:
+async def graduations(url: str = PUMPPORTAL_WS, idle_timeout: float = 60, ping_every: float = 15,
+                      on_create=None) -> AsyncIterator[dict]:
     """Yield {'mint': ..., 'raw': ...} every time a Pump.fun token migrates to a DEX pool.
     Reconnects automatically."""
     backoff = 1
@@ -41,6 +42,8 @@ async def graduations(url: str = PUMPPORTAL_WS, idle_timeout: float = 60, ping_e
         try:
             ws = await WebSocket.connect(url)
             await ws.send(json.dumps({"method": "subscribeMigration"}))
+            if on_create is not None:   # new launches arrive on the same connection (one connection only)
+                await ws.send(json.dumps({"method": "subscribeNewToken"}))
             log.info("Connected to PumpPortal, listening for graduations")
             FEED.update(connected=True, since=time.time())
             backoff = 1
@@ -49,7 +52,19 @@ async def graduations(url: str = PUMPPORTAL_WS, idle_timeout: float = 60, ping_e
                     data = json.loads(message)
                 except ValueError:
                     continue
-                mint = data.get("mint") if isinstance(data, dict) else None
+                if not isinstance(data, dict):
+                    continue
+                tx = str(data.get("txType") or "").lower()
+                if tx == "create":
+                    if on_create is not None:
+                        try:
+                            on_create(data)
+                        except Exception as e:  # a bad launch message must never stop graduations
+                            log.warning("launch handler error: %s", e)
+                    continue
+                if tx in ("buy", "sell"):
+                    continue
+                mint = data.get("mint")
                 if mint:
                     FEED["last_event"] = time.time()
                     yield {"mint": mint, "raw": data}

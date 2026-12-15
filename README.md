@@ -85,4 +85,4 @@ python -m pytest -q tests
 
 ## Strategies
 
-Five paper strategies run side by side, each with its own account: Fresh graduates (control), Survivor momentum, Survivor momentum daytime, Big runners, and Short big meme coins (Hyperliquid futures, no leverage, +15% stop, -20% take-profit, funding included). New Pump.fun coins cannot be shorted: nobody lends them and they have no futures.
+Five paper strategies run side by side, each with its own account: Fresh graduates (control), Survivor momentum, Survivor momentum daytime, Big runners, Launch sniper (new Pump.fun coins with a creator buy of 1 SOL or more, +30%/-30%, out after 2 minutes, prices read from the bonding curve on Solana), and Short big meme coins (Hyperliquid futures, no leverage, +15% stop, -20% take-profit, funding included). New Pump.fun coins cannot be shorted: nobody lends them and they have no futures.

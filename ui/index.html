@@ -257,6 +257,8 @@
     <h2>Coins being checked <span class="count num" id="watchCount"></span></h2>
     <div class="sheet" id="watchlist"></div>
     <p class="dropped-note num" id="droppedNote"></p>
+    <h2>New launches <span class="count num" id="launchCount"></span></h2>
+    <div class="sheet" id="launches"></div>
     <h2>Meme coin futures <span class="count" id="futStatus"></span></h2>
     <div class="sheet" id="futures"></div>
     <h2>Recently rejected</h2>
@@ -534,6 +536,16 @@ function renderWatch(s) {
     : `<div class="empty"><strong>Waiting for new coins</strong>New coins usually show up every few minutes. Survivors are tracked for up to 24 hours.</div>`;
   $("droppedNote").textContent = s.dead_dropped_today ? `${s.dead_dropped_today} dead or drained coin${s.dead_dropped_today === 1 ? "" : "s"} dropped today without waiting.` : "";
 
+  const L = s.launch;
+  if (L) {
+    $("launchCount").textContent = L.seen ? `${L.passed} of ${L.seen} qualified` : "";
+    const head = `<div class="row"><span class="t">${L.status === "Live" ? "Watching every new Pump.fun coin" : esc(L.status)}</span>
+      <span class="s num">${L.seen} launches seen since start. A coin qualifies when its creator buys at least 1 SOL.${L.missed ? ` ${L.missed} missed because no price arrived in time.` : ""}</span></div>`;
+    $("launches").innerHTML = head + (L.recent.length ? L.recent.map((x) => `
+      <div class="row"><span class="t">${dexLink(x.mint, x.symbol)}</span><span class="r s num" style="grid-column:auto">${ago(x.ts)}</span>
+        <span class="s num">Creator bought ${Number(x.dev_sol).toFixed(2)} SOL. ${esc(x.result)}</span></div>`).join("")
+      : `<div class="empty">No qualifying launch yet. They usually arrive every minute or two.</div>`);
+  }
   const fw = s.short_watch || [];
   $("futStatus").textContent = fw.length ? `${fw.filter((f) => f.ok).length} of ${fw.length} ready to short` : "";
   $("futures").innerHTML = fw.length ? fw.map((f) => `

@@ -26,7 +26,7 @@ class StrategySpec:
     summary: str
     evidence: str
     overrides: dict = field(default_factory=dict)
-    kind: str = "spot"          # "spot": buys Pump.fun graduates; "perp_short": shorts meme coin futures
+    kind: str = "spot"          # "spot": graduates; "perp_short": futures shorts; "launch": new launches
 
     def settings(self, base: Settings) -> Settings:
         return replace(base, **self.overrides)
@@ -80,6 +80,19 @@ STRATEGIES: list[StrategySpec] = [
         summary="Bets against established meme coins on Hyperliquid futures when they are already falling and shorts are being paid. No leverage. Covers at +15% (loss) or −20% (profit).",
         evidence="Meme coins fell about 48% in 2026 and shorts usually earn funding, but squeezes are common and no independent study proves this profits.",
         kind="perp_short",
+    ),
+    StrategySpec(
+        id="launch",
+        name="Launch sniper",
+        summary="Buys brand-new Pump.fun coins seconds after launch when the creator bought at least 1 SOL. Sells at +30% or −30%, and always after 2 minutes.",
+        evidence="From one published replay of a single hour (+40 SOL on 1,034 trades, best of 270 settings). Likely over-fitted; most launches are rugs and faster bots get there first.",
+        kind="launch",
+        overrides={
+            "position_size_pct": 1.0, "max_open_positions": 10,
+            "stop_loss_pct": 30, "take_profits": [(1.3, 1.0)],
+            "time_stop_min": 2, "time_stop_min_gain_pct": 100000,   # always out after 2 minutes
+            "rug_liquidity_drop_pct": 60, "sim_fee_pct": 3.0,         # Pump.fun fee + slippage + tip
+        },
     ),
 ]
 

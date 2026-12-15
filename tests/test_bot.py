@@ -200,7 +200,7 @@ def test_full_bot_cycle_with_fake_market(monkeypatch):
                 r["freezeAuthority"] = "DEV"
             return r
 
-    async def fake_graduations():
+    async def fake_graduations(**_kw):
         yield {"mint": "GOOD"}
         yield {"mint": "SCAM"}
         while True:
@@ -390,7 +390,7 @@ def test_app_api(monkeypatch, tmp_path):
         status, state = await get_json(base + "/api/state")
         g = next(x for x in state["strategies"] if x["id"] == "graduate")
         assert status == 200 and g["balance_sol"] == s.starting_balance_sol and state["positions"] == []
-        assert len(state["strategies"]) == 5
+        assert len(state["strategies"]) == 6
 
         # pause / resume
         assert (await post_json(base + "/api/pause", {}))[0] == 200 and b.paused
@@ -628,7 +628,7 @@ def test_strategy_toggles_via_settings(tmp_path):
     ok, _ = app.apply_settings({"STRATEGY_GRADUATE": "0"})
     assert ok and not b.runners["graduate"].enabled
     assert "STRATEGY_GRADUATE=0" in (tmp_path / ".env").read_text()
-    ok, msg = app.apply_settings({k: "0" for k in ("STRATEGY_GRADUATE", "STRATEGY_SURVIVOR", "STRATEGY_SURVIVOR_DAY", "STRATEGY_RUNNER", "STRATEGY_SHORT_MEMES")})
+    ok, msg = app.apply_settings({k: "0" for k in ("STRATEGY_GRADUATE", "STRATEGY_SURVIVOR", "STRATEGY_SURVIVOR_DAY", "STRATEGY_RUNNER", "STRATEGY_SHORT_MEMES", "STRATEGY_LAUNCH")})
     assert not ok and "at least one" in msg
     fields = app.settings_payload()
     assert fields[0]["type"] == "bool" and fields[0]["value"] is False
@@ -876,3 +876,138 @@ def test_cover_short_from_the_app(tmp_path):
     r.broker.open("WIF", 1.0, now=time.time())
     ok, msg = asyncio.run(b.close_position("PERP:WIF", "short_memes"))
     assert ok and "Covered" in msg and not r.broker.positions
+
+
+
+# ---------- launch sniper ----------
+def _curve_bytes(v_tokens, v_sol, complete=False):
+    import struct
+    return b"\x00" * 8 + struct.pack("<5Q", v_tokens, v_sol, 0, 0, 10**15) + bytes([1 if complete else 0]) + b"\x00" * 32
+
+
+def test_decode_curve():
+    from launch import decode_curve
+    c = decode_curve(_curve_bytes(1_000_000_000 * 10**6, 30 * 10**9))
+    assert abs(c["price_sol"] - 3e-8) < 1e-15 and abs(c["mcap_sol"] - 30) < 1e-9 and not c["complete"]
+    assert decode_curve(_curve_bytes(10**15, 10**10, complete=True))["complete"]
+    assert decode_curve(b"short") is None
+
+
+def _launch_ev(mint="L1", dev=1.5):
+    return {"txType": "create", "mint": mint, "bondingCurveKey": "CURVE_" + mint, "solAmount": dev,
+            "symbol": "NEW", "vSolInBondingCurve": 30, "vTokensInBondingCurve": 1_000_000_000}
+
+
+def test_launch_sniper_trades(monkeypatch, tmp_path):
+    import bot as botmod
+    import launch as launchmod
+    price = {"CURVE_L1": 3.3e-8}
+    complete = {"CURVE_L1": False}
+
+    async def fake_read(keys):
+        return {k: {"price_sol": price[k], "v_sol": 33.0, "real_sol": 3, "complete": complete[k],
+                    "mcap_sol": price[k] * 1e9} for k in keys if k in price}
+
+    monkeypatch.setattr(launchmod, "read_curves", fake_read)
+    b = botmod.Bot(S(db_path=str(tmp_path / "l.db")))
+    b.sol_usd = 100.0
+    r = b.runners["launch"]
+    b.on_new_token(_launch_ev(dev=0.2, mint="SMALL"))      # creator bought too little
+    b.on_new_token(_launch_ev())
+    d = b.launch_desk
+    assert d.seen == 2 and d.skipped == 1 and set(d.pending) == {"L1"}
+    asyncio.run(d.cycle(b, r))
+    pos = r.broker.positions["L1"]
+    assert pos.entry_price > 3.3e-8                             # bought at the read price plus costs, not the launch price
+    assert "10% above launch price" in d.recent[0]["result"]
+    assert abs(pos.cost_sol - 0.05) < 1e-9                    # 1% of 5 SOL
+    # +30% take profit (measured from the real entry, costs included)
+    price["CURVE_L1"] = pos.entry_price * 1.31
+    asyncio.run(d.cycle(b, r))
+    assert not r.broker.positions
+    rows = b.store.db.execute("SELECT side, strategy, reason FROM trades ORDER BY rowid").fetchall()
+    assert rows[0][:2] == ("buy", "launch") and rows[1][0] == "sell" and "take-profit" in rows[1][2]
+    assert {x["id"]: x for x in b.snapshot()["strategies"]}["launch"]["stats"]["wins"] == 1
+
+
+def test_launch_time_stop_graduation_and_missed(monkeypatch, tmp_path):
+    import bot as botmod
+    import launch as launchmod
+    curves = {}
+
+    async def fake_read(keys):
+        return {k: curves[k] for k in keys if k in curves}
+
+    monkeypatch.setattr(launchmod, "read_curves", fake_read)
+    b = botmod.Bot(S(db_path=str(tmp_path / "t.db")))
+    b.sol_usd = 100.0
+    r, d = b.runners["launch"], b.launch_desk
+    curves["CURVE_A"] = {"price_sol": 3e-8, "v_sol": 30.0, "real_sol": 1, "complete": False, "mcap_sol": 30}
+    b.on_new_token(_launch_ev("A"))
+    asyncio.run(d.cycle(b, r))
+    pos = r.broker.positions["A"]
+    pos.opened_at -= 121                                         # two minutes pass, price flat
+    asyncio.run(d.cycle(b, r))
+    assert "A" not in r.broker.positions
+    assert "time stop" in b.store.db.execute("SELECT reason FROM trades WHERE side='sell'").fetchone()[0]
+    # graduates while held
+    curves["CURVE_B"] = {"price_sol": 3e-8, "v_sol": 30.0, "real_sol": 1, "complete": False, "mcap_sol": 30}
+    b.on_new_token(_launch_ev("B"))
+    asyncio.run(d.cycle(b, r))
+    curves["CURVE_B"] = {**curves["CURVE_B"], "complete": True}
+    asyncio.run(d.cycle(b, r))
+    assert "B" not in r.broker.positions
+    # no price within 10 seconds: missed, nothing bought
+    b.on_new_token(_launch_ev("C"))
+    d.pending["C"]["_decided"] -= 11
+    asyncio.run(d.cycle(b, r))
+    assert "C" not in r.broker.positions and d.missed == 1
+    # switched off: nothing new is bought
+    b.s.strategy_enabled["launch"] = False
+    b.on_new_token(_launch_ev("D"))
+    assert "D" not in d.pending and "switched off" in d.recent[0]["result"]
+
+
+def test_launch_rpc_down_is_harmless(monkeypatch, tmp_path):
+    import bot as botmod
+    import launch as launchmod
+
+    async def broken(keys):
+        raise ConnectionError("Solana RPC status 0")
+
+    monkeypatch.setattr(launchmod, "read_curves", broken)
+    b = botmod.Bot(S(db_path=str(tmp_path / "r.db")))
+    b.on_new_token(_launch_ev("X"))
+    asyncio.run(b.launch_desk.cycle(b, b.runners["launch"]))
+    assert "Can't read prices" in b.launch_desk.info()["status"]
+
+
+def test_feed_routes_launches_separately():
+    """New-launch messages go to the launch handler and are never treated as graduations."""
+    import pytest
+    websockets = pytest.importorskip("websockets")
+    import json as _json
+    from sources import graduations
+    subs = []
+
+    async def handler(ws):
+        subs.append(_json.loads(await ws.recv()))
+        subs.append(_json.loads(await ws.recv()))
+        await ws.send(_json.dumps({"txType": "create", "mint": "NEWLAUNCH", "bondingCurveKey": "C"}))
+        await ws.send(_json.dumps({"txType": "buy", "mint": "TRADE"}))
+        await ws.send(_json.dumps({"txType": "migrate", "mint": "GRAD"}))
+        await asyncio.sleep(1)
+
+    created = []
+
+    async def run():
+        async with websockets.serve(handler, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            gen = graduations(f"ws://127.0.0.1:{port}/", on_create=created.append)
+            ev = await gen.__anext__()
+            await gen.aclose()
+            return ev["mint"]
+
+    assert asyncio.run(asyncio.wait_for(run(), 10)) == "GRAD"
+    assert [c["mint"] for c in created] == ["NEWLAUNCH"]
+    assert {"method": "subscribeNewToken"} in subs
