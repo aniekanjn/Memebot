@@ -267,6 +267,8 @@
 
   <!-- HISTORY -->
   <section class="view" id="view-history">
+    <h2>What's working</h2>
+    <div class="sheet" id="insights"></div>
     <h2>Trades</h2>
     <div class="sheet" id="trades"></div>
     <h2>Why trades closed</h2>
@@ -568,7 +570,43 @@ function bars(obj) {
   return entries.map(([k, n]) => `<div class="bar"><div class="bar-top"><span>${esc(k)}</span><span class="num">${n}</span></div><div class="bar-fill" style="width:${(n / max) * 100}%"></div></div>`).join("");
 }
 
+function pctTxt(v) { return v == null ? "–" : `${v >= 0 ? "+" : "−"}${Math.abs(v * 100).toFixed(1)}%`; }
+function ruleTxt(b) {
+  return `Creator buy ${b.dev_min} SOL or more${b.above_max != null ? `, buy only if under ${b.above_max}% above launch price` : ""}. ` +
+    `Sell at +${Math.round((b.tp - 1) * 100)}% or −${Math.round((1 - b.sl) * 100)}%, or after ${b.hold >= 60 ? b.hold / 60 + " min" : b.hold + " s"}.`;
+}
+function renderInsights(s) {
+  const I = s.insights || {}, L = s.launch || {};
+  const live = L.shadow_live ? ` ${L.shadow_live} being recorded right now.` : "";
+  if (!I.launches) {
+    $("insights").innerHTML = `<div class="empty"><strong>Learning from every launch</strong>The bot records the price of each new coin for 5 minutes, bought or not, and tests 720 rule combinations on them. Results appear after the first launches finish recording.${esc(live)}</div>`;
+    return;
+  }
+  const rows = [];
+  rows.push(`<div class="row"><span class="t">${I.launches} launches shadow-tested</span><span class="s">${esc(live.trim())} Each one is replayed against 720 rules, with costs included.</span></div>`);
+  if (I.current && I.current.n) {
+    rows.push(`<div class="row"><span class="t">Launch sniper's current rule</span><span class="r num ${I.current.avg >= 0 ? "up" : "down"}">${pctTxt(I.current.avg)} a trade</span>
+      <span class="s num">${pct(I.current.win)} won, over ${I.current.n} launches with a 1+ SOL creator buy</span></div>`);
+  }
+  if (I.best) {
+    const b = I.best;
+    const verdict = I.validated
+      ? `<span class="tag ok">Held up on newer launches</span> "Launch sniper, learned" is now trading this rule.`
+      : `<span class="tag no">Did not hold up yet</span> It made money on older launches but not on newer ones, so it is probably luck. "Launch sniper, learned" stays idle.`;
+    rows.push(`<div class="row"><span class="t">Best rule found</span><span class="s">${esc(ruleTxt(b))}</span>
+      <span class="s num">Older launches: ${pctTxt(b.train.avg)} a trade (${b.train.n}). Newer launches: ${pctTxt(b.test.avg)} a trade (${b.test.n}).</span>
+      <span class="s">${verdict}</span>
+      <span class="s num">${I.top_held} of the ${I.top_checked} best rules also made money on newer launches.</span></div>`);
+  } else if (I.needed) {
+    rows.push(`<div class="row"><span class="t">Not enough launches yet</span><span class="s num">About ${I.needed} more needed before rules can be tested fairly.</span></div>`);
+  }
+  const table = (title, list) => list.some((x) => x.n) ? `<div class="row"><span class="t">${title}</span><span class="s">Current rule's result per trade</span></div>` +
+    list.filter((x) => x.n).map((x) => `<div class="bar"><div class="bar-top"><span>${esc(x.label)}</span><span class="num ${x.avg >= 0 ? "up" : "down"}">${pctTxt(x.avg)}<span class="s" style="color:var(--muted)">, ${pct(x.win)} won of ${x.n}</span></span></div></div>`).join("") : "";
+  $("insights").innerHTML = rows.join("") + `<div class="bars">${table("By creator's buy", I.by_dev || [])}${table("By how far above launch the bot would buy", I.by_above || [])}</div>`;
+}
+
 function renderHistory(s) {
+  renderInsights(s);
   $("trades").innerHTML = s.trades.length ? s.trades.map((t) => `
     <div class="row"><span class="t"><span class="tag ${t.side === "short" ? "buy" : t.side === "cover" ? "sell" : t.side}">${({ buy: "Bought", sell: "Sold", short: "Shorted", cover: "Covered" })[t.side] || t.side}</span>${t.mint.startsWith("PERP:") ? esc(t.symbol) : dexLink(t.mint, t.symbol)}<span class="stag">${esc(nameOf(t.strategy))}</span></span>
       <span class="r num ${t.side === "sell" || t.side === "cover" ? (t.pnl >= 0 ? "up" : "down") : ""}">${t.side === "sell" || t.side === "cover" ? signed(t.pnl) + " SOL" : sol(t.sol) + " SOL"}</span>

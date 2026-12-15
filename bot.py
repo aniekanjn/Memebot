@@ -18,7 +18,7 @@ import logging
 import os
 import time
 from collections import deque
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 
 import report
 import safety
@@ -29,6 +29,7 @@ from paper import PaperBroker
 from server import App
 from sources import FEED, DexScreener, RugCheck, graduations
 from storage import Store
+import insights
 from launch import LaunchDesk, read_curves
 from shorts import ShortRunner
 from strategies import BY_ID, STRATEGIES, StrategySpec
@@ -89,9 +90,14 @@ class Runner:
         self.traded: set[str] = set()
         self.equity_history: deque = deque(maxlen=1440)
 
+    dynamic: dict | None = None      # rule learned at run time (Launch sniper, learned)
+    needs_rule: bool = False
+
     def settings(self) -> Settings:
         """This strategy's rules: your Settings plus the strategy's own overrides (always current)."""
         s = self.spec.settings(self.base)
+        if self.dynamic:
+            s = replace(s, **self.dynamic)
         if hasattr(self, "broker"):
             self.broker.s = s
         return s
@@ -135,6 +141,7 @@ class Bot:
         self.paused = False
         self.started_at = time.time()
         self.launch_desk = LaunchDesk()
+        self.insights: dict = {}
         self.dead_dropped = 0
         self.dead_day = time.strftime("%Y-%m-%d")
         self.updater = Updater(s.update_repo, s.update_branch, s.auto_update, s.update_check_min)
@@ -143,7 +150,11 @@ class Bot:
 
     @staticmethod
     def _make_runner(spec: StrategySpec, s: Settings):
-        return ShortRunner(spec, s) if spec.kind == "perp_short" else Runner(spec, s)
+        if spec.kind == "perp_short":
+            return ShortRunner(spec, s)
+        r = Runner(spec, s)
+        r.needs_rule = spec.id == "launch_learned"
+        return r
 
     def spot_runners(self) -> list:
         return [r for r in self.runners.values() if r.spec.kind == "spot"]
@@ -176,6 +187,7 @@ class Bot:
             "watchlist": [asdict(w) for w in self.watchlist.values() if not w.rejected],
             "rejections": list(self.rejections),
             "dead": [self.dead_day, self.dead_dropped],
+            "learned_rule": self.runners["launch_learned"].dynamic if "launch_learned" in self.runners else None,
             "launch_curves": {m: k for m, k in self.launch_desk.curve_of.items()
                               if any(m in r.broker.positions for r in self.launch_runners())},
             "saved_at": time.time(),
@@ -210,6 +222,11 @@ class Bot:
                     self.watchlist[w.mint] = w
             self.rejections = deque(st.get("rejections", []), maxlen=30)
             self.launch_desk.curve_of.update(st.get("launch_curves", {}))
+            lr = st.get("learned_rule")
+            if lr and "launch_learned" in self.runners:
+                if "take_profits" in lr:
+                    lr["take_profits"] = [tuple(x) for x in lr["take_profits"]]
+                self.runners["launch_learned"].dynamic = lr
             if st.get("dead"):
                 self.dead_day, self.dead_dropped = st["dead"]
             self.last_prices = st.get("last_prices", {})
@@ -249,8 +266,7 @@ class Bot:
 
     # ---------- 1. discovery ----------
     def on_new_token(self, ev: dict):
-        for r in self.launch_runners():
-            self.launch_desk.consider(ev, r, self.paused)
+        self.launch_desk.consider(ev, self.launch_runners(), self.paused)
 
     async def listen(self):
         on_create = self.on_new_token if self.launch_runners() else None
@@ -452,9 +468,27 @@ class Bot:
     async def launch_loop(self):
         while True:
             await asyncio.sleep(2)
-            for r in self.launch_runners():
-                if r.enabled or r.broker.positions:
-                    await self.launch_desk.cycle(self, r)
+            await self.launch_desk.cycle(self, self.launch_runners())
+
+    def refresh_rule(self) -> dict:
+        """Re-run the rule finder on the shadow tests and update the learned strategy."""
+        report = insights.find_rule(insights.load_rows(self.s.db_path))
+        r = self.runners.get("launch_learned")
+        if r is not None:
+            new = insights.rule_overrides(report["best"]) if report["validated"] else None
+            if new != r.dynamic:
+                r.dynamic = new
+                log.info("Learned launch rule %s", "updated" if new else "paused: no rule holds up on newer launches")
+        self.insights = report
+        return report
+
+    async def insights_loop(self):
+        while True:
+            try:
+                await asyncio.to_thread(self.refresh_rule)
+            except Exception as e:
+                log.warning("Rule finder error: %s", e)
+            await asyncio.sleep(600)
 
     # ---------- 3b. meme coin futures shorts ----------
     async def shorts_loop(self):
@@ -573,6 +607,7 @@ class Bot:
             "log": list(LOG_BUFFER.lines)[-60:],
             "update": self.updater.info(),
             "launch": self.launch_desk.info(),
+            "insights": self.insights,
             "short_watch": short_watch,
             "short_status": short_status,
         }
@@ -584,7 +619,8 @@ class Bot:
         await self.notify.send(f"Bot version {self.updater.local} started in PAPER mode. Testing: {names}")
         try:
             await asyncio.gather(self.listen(), self.scan(), self.manage(), self.status(), self.track_equity(),
-                                 self.shorts_loop(), self.launch_loop(), self.updater.loop())
+                                 self.shorts_loop(), self.launch_loop(), self.insights_loop(),
+                                 self.updater.loop())
         finally:
             self.save_state()  # also save when you stop the bot with Ctrl+C
             log.info("Saved %d coin(s) on the watchlist", len(self.watchlist))

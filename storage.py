@@ -19,6 +19,10 @@ class Store:
                 sol REAL, pnl_sol REAL, reason TEXT, mode TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_trades_mint ON trades(mint);
+            CREATE TABLE IF NOT EXISTS launch_shadow (
+                ts REAL, mint TEXT, symbol TEXT, dev_sol REAL, delay_s REAL, above_pct REAL,
+                v_sol REAL, hour INTEGER, results TEXT
+            );
             """
         )
         cols = [r[1] for r in self.db.execute("PRAGMA table_info(trades)")]
@@ -39,5 +43,14 @@ class Store:
             "INSERT INTO trades (ts, mint, symbol, side, tokens, price_sol, sol, pnl_sol, reason, mode, strategy) "
             "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
             (time.time(), mint, symbol, side, tokens, price_sol, sol, pnl_sol, reason, mode, strategy),
+        )
+        self.db.commit()
+
+    def log_shadow(self, row: dict):
+        """One shadow-tested launch: its features and the net return of every exit rule."""
+        self.db.execute(
+            "INSERT INTO launch_shadow VALUES (?,?,?,?,?,?,?,?,?)",
+            (row["ts"], row["mint"], row["symbol"], row["dev_sol"], row["delay_s"], row["above_pct"],
+             row["v_sol"], row["hour"], json.dumps(row["results"])),
         )
         self.db.commit()

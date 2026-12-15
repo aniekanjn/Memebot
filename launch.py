@@ -1,12 +1,16 @@
-"""Paper strategy: buy brand-new Pump.fun launches within seconds ("Launch sniper").
+"""Launch strategies: buy brand-new Pump.fun coins within seconds.
 
-Rule (from a published replay test, not proven on fresh data): buy when the creator's own
-first buy is at least 1 SOL, sell at +30% or -30%, and always sell after 120 seconds.
+"Launch sniper" uses a fixed published rule (creator buy >= 1 SOL, +30% / -30%, out after
+120 s). "Launch sniper, learned" uses only a rule that held up on newer launches (insights.py).
 
-Prices come straight from the coin's Pump.fun bonding curve on the Solana blockchain
+Prices come straight from each coin's Pump.fun bonding curve on the Solana blockchain
 (free public RPC), read every 2 seconds. To be honest about speed, the bot does NOT buy at
 the launch price: it buys at the first price it can read after deciding (a second or two
-later, like a real bot on a phone), plus Pump.fun's fee and extra slippage.
+later, like a real bot on a phone), plus Pump.fun's fee and slippage.
+
+Every launch with a creator buy of 0.3 SOL or more is also shadow-tested: its price is
+recorded for 5 minutes whether or not anything buys it, so the rule finder learns from
+hundreds of launches an hour instead of a handful of trades.
 """
 from __future__ import annotations
 
@@ -17,6 +21,7 @@ import struct
 import time
 from collections import deque
 
+from insights import simulate_exits
 from net import post_json
 
 log = logging.getLogger("launch")
@@ -26,8 +31,10 @@ LAMPORTS = 1_000_000_000
 TOKEN_DECIMALS = 1_000_000
 TOTAL_SUPPLY = 1_000_000_000          # every Pump.fun coin has 1 billion tokens
 
-MIN_DEV_BUY_SOL = 1.0
 PENDING_TIMEOUT_SEC = 10              # give up on a buy if no price can be read within 10 s
+SHADOW_MIN_DEV_SOL = 0.3
+SHADOW_MAX = 80                       # launches shadow-tested at the same time
+SHADOW_SECONDS = 300
 
 
 def decode_curve(data: bytes) -> dict | None:
@@ -44,7 +51,7 @@ def decode_curve(data: bytes) -> dict | None:
 
 
 async def read_curves(keys: list[str]) -> dict[str, dict]:
-    """{curve_key: decoded curve} for up to 100 bonding curve accounts in one request."""
+    """{curve_key: decoded curve} for bonding curve accounts, 100 per request."""
     out: dict[str, dict] = {}
     for i in range(0, len(keys), 100):
         chunk = keys[i:i + 100]
@@ -55,64 +62,84 @@ async def read_curves(keys: list[str]) -> dict[str, dict]:
             raise ConnectionError(f"Solana RPC status {status}")
         for key, acc in zip(chunk, data["result"].get("value") or []):
             if acc and acc.get("data"):
-                raw = base64.b64decode(acc["data"][0])
-                curve = decode_curve(raw)
+                curve = decode_curve(base64.b64decode(acc["data"][0]))
                 if curve:
                     out[key] = curve
     return out
 
 
+def _launch_price(ev: dict) -> float:
+    v_sol = float(ev.get("vSolInBondingCurve") or 0)
+    v_tok = float(ev.get("vTokensInBondingCurve") or 0)
+    return v_sol / v_tok if v_sol and v_tok else 0.0
+
+
 class LaunchDesk:
-    """Watches new launches for the Launch sniper strategy and feeds its paper account."""
+    """Feeds new launches to the launch strategies and shadow-tests them for the rule finder."""
 
     def __init__(self):
-        self.pending: dict[str, dict] = {}      # mint -> launch event waiting for a first price read
-        self.curve_of: dict[str, str] = {}      # mint -> bonding curve account
+        self.pending: dict[tuple[str, str], dict] = {}   # (strategy id, mint) -> launch waiting for a price
+        self.curve_of: dict[str, str] = {}               # mint -> bonding curve account
+        self.shadow: dict[str, dict] = {}                # mint -> recorded price path
         self.seen = 0
         self.passed = 0
         self.skipped = 0
         self.missed = 0
+        self.shadowed = 0
         self.status = "Waiting for new launches"
-        self.recent: deque = deque(maxlen=20)   # latest launches and what happened to them
+        self.recent: deque = deque(maxlen=20)
 
-    def consider(self, ev: dict, runner, paused: bool) -> None:
+    def consider(self, ev: dict, runners: list, paused: bool) -> None:
         """Called for every new Pump.fun launch."""
         self.seen += 1
-        mint = ev.get("mint")
-        curve = ev.get("bondingCurveKey")
+        mint, curve = ev.get("mint"), ev.get("bondingCurveKey")
         dev_sol = float(ev.get("solAmount") or 0)
         symbol = str(ev.get("symbol") or "?")[:16]
         if not mint or not curve:
             self.skipped += 1
             return
-        if dev_sol < MIN_DEV_BUY_SOL:
-            self.skipped += 1
-            return
-        self.passed += 1
-        entry = {"ts": time.time(), "mint": mint, "symbol": symbol, "dev_sol": dev_sol, "result": ""}
-        if paused:
-            entry["result"] = "Skipped: buying paused"
-        elif not runner.enabled:
-            entry["result"] = "Skipped: strategy switched off"
-        elif mint in runner.traded or mint in self.pending:
-            return
-        else:
-            can, why = runner.broker.can_open()
-            if not can:
-                entry["result"] = f"Skipped: {why}"
+        if dev_sol >= SHADOW_MIN_DEV_SOL and len(self.shadow) < SHADOW_MAX and mint not in self.shadow:
+            self.shadow[mint] = {"t0": time.time(), "curve": curve, "dev_sol": dev_sol, "symbol": symbol,
+                                 "launch_px": _launch_price(ev), "path": [], "first": None}
+            self.curve_of[mint] = curve
+        qualified = False
+        for r in runners:
+            rs = r.settings()
+            if dev_sol < rs.launch_min_dev_sol:
+                continue
+            qualified = True
+            entry = {"ts": time.time(), "mint": mint, "symbol": symbol, "dev_sol": dev_sol,
+                     "strategy": r.spec.name, "result": ""}
+            if paused:
+                entry["result"] = "Skipped: buying paused"
+            elif not r.enabled:
+                continue
+            elif getattr(r, "needs_rule", False) and not getattr(r, "dynamic", None):
+                continue        # the learned strategy waits for a rule that held up
+            elif mint in r.traded or (r.spec.id, mint) in self.pending:
+                continue
             else:
-                entry["result"] = "Buying…"
-                self.pending[mint] = {**ev, "_decided": time.time(), "_entry": entry}
-                self.curve_of[mint] = curve
-        self.recent.appendleft(entry)
+                can, why = r.broker.can_open()
+                if not can:
+                    entry["result"] = f"Skipped: {why}"
+                else:
+                    entry["result"] = "Buying…"
+                    self.pending[(r.spec.id, mint)] = {**ev, "_decided": time.time(), "_entry": entry}
+                    self.curve_of[mint] = curve
+            self.recent.appendleft(entry)
+        if qualified:
+            self.passed += 1
+        else:
+            self.skipped += 1
 
-    async def cycle(self, bot, runner) -> None:
-        """Every ~2 seconds: fill pending buys and manage open launch trades."""
-        held = list(runner.broker.positions)
-        mints = list(dict.fromkeys(list(self.pending) + held))
-        if not mints:
-            return
+    async def cycle(self, bot, runners: list) -> None:
+        """Every ~2 seconds: fill pending buys, manage open launch trades, record shadow prices."""
+        by_id = {r.spec.id: r for r in runners}
+        held = [m for r in runners for m in r.broker.positions]
+        mints = list(dict.fromkeys([m for (_sid, m) in self.pending] + held + list(self.shadow)))
         keys = [self.curve_of[m] for m in mints if m in self.curve_of]
+        if not keys:
+            return
         try:
             curves = await read_curves(keys)
         except Exception as e:
@@ -122,57 +149,98 @@ class LaunchDesk:
         self.status = "Live"
         now = time.time()
         sol_usd = bot.sol_usd or 0.0
-        rs = runner.settings()
 
-        # 1. fill pending buys at the first price we can actually read (no launch-price fills)
-        for mint, ev in list(self.pending.items()):
+        # 1. fill pending buys at the first price we can actually read
+        for (sid, mint), ev in list(self.pending.items()):
+            r = by_id.get(sid)
             entry = ev["_entry"]
             c = curves.get(self.curve_of.get(mint, ""))
+            if r is None:
+                self.pending.pop((sid, mint), None)
+                continue
             if not c:
                 if now - ev["_decided"] > PENDING_TIMEOUT_SEC:
-                    self.pending.pop(mint, None)
+                    self.pending.pop((sid, mint), None)
                     self.missed += 1
                     entry["result"] = "Missed: no price in time"
                 continue
-            self.pending.pop(mint, None)
+            self.pending.pop((sid, mint), None)
             if c["complete"] or not sol_usd:
                 entry["result"] = "Missed: " + ("already graduated" if c["complete"] else "waiting for the SOL price")
                 continue
-            can, why = runner.broker.can_open()
+            rs = r.settings()
+            launch_px = _launch_price(ev)
+            above = (c["price_sol"] / launch_px - 1) * 100 if launch_px else 0.0
+            if rs.launch_max_above_pct is not None and above > rs.launch_max_above_pct:
+                entry["result"] = f"Skipped: already {above:+.0f}% above launch (limit {rs.launch_max_above_pct:g}%)"
+                continue
+            can, why = r.broker.can_open()
             if not can:
                 entry["result"] = f"Skipped: {why}"
                 continue
-            launch_px = (float(ev.get("vSolInBondingCurve") or 0) / max(float(ev.get("vTokensInBondingCurve") or 1), 1))
-            pos = runner.broker.buy(mint, ev.get("symbol", "?")[:16], c["price_sol"], sol_usd,
-                                    2 * c["v_sol"] * sol_usd, now=now)
-            runner.traded.add(mint)
+            pos = r.broker.buy(mint, str(ev.get("symbol") or "?")[:16], c["price_sol"], sol_usd,
+                               2 * c["v_sol"] * sol_usd, now=now)
+            r.traded.add(mint)
             bot.last_prices[mint] = c["price_sol"]
-            late = (c["price_sol"] / launch_px - 1) * 100 if launch_px else 0
-            entry["result"] = f"Bought {now - ev['_decided']:.1f}s after launch, {late:+.0f}% above launch price"
+            entry["result"] = f"Bought {now - ev['_decided']:.1f}s after launch, {above:+.0f}% above launch price"
             bot.store.log_trade(mint, pos.symbol, "buy", pos.tokens, pos.entry_price, pos.cost_sol, 0.0,
-                                f"dev bought {float(ev.get('solAmount') or 0):.2f} SOL", strategy=runner.spec.id)
+                                f"dev bought {float(ev.get('solAmount') or 0):.2f} SOL, {above:+.0f}% above launch",
+                                strategy=r.spec.id)
             bot.save_state()
 
         # 2. exits for open launch trades
-        for mint, pos in list(runner.broker.positions.items()):
-            c = curves.get(self.curve_of.get(mint, ""))
-            if not c:
+        from strategy import exit_actions
+        for r in runners:
+            rs = r.settings()
+            for mint, pos in list(r.broker.positions.items()):
+                c = curves.get(self.curve_of.get(mint, ""))
+                if not c:
+                    continue
+                su = sol_usd or 1.0
+                m = {"price_sol": c["price_sol"], "sol_usd": su, "liquidity_usd": 2 * c["v_sol"] * su}
+                bot.last_prices[mint] = c["price_sol"]
+                if c["complete"]:
+                    await bot._sell(r, pos, 1.0, m, "graduated while held")
+                    continue
+                for fraction, reason in exit_actions(pos, m["price_sol"], m["liquidity_usd"], now, rs):
+                    await bot._sell(r, pos, fraction, m, reason)
+                    if pos.closed:
+                        break
+
+        # 3. shadow tests: record the price path, then score every exit rule
+        for mint, sh in list(self.shadow.items()):
+            c = curves.get(sh["curve"])
+            if c is None:
+                if sh["first"] is None and now - sh["t0"] > PENDING_TIMEOUT_SEC:
+                    self.shadow.pop(mint, None)       # never got a price: like a missed buy
                 continue
-            m = {"price_sol": c["price_sol"], "sol_usd": sol_usd or 1.0, "liquidity_usd": 2 * c["v_sol"] * (sol_usd or 1.0)}
-            bot.last_prices[mint] = c["price_sol"]
-            if c["complete"]:
-                await bot._sell(runner, pos, 1.0, m, "graduated while held")
-                continue
-            from strategy import exit_actions
-            for fraction, reason in exit_actions(pos, m["price_sol"], m["liquidity_usd"], now, rs):
-                await bot._sell(runner, pos, fraction, m, reason)
-                if pos.closed:
-                    break
-        # forget curves we no longer need
+            if sh["first"] is None:
+                sh["first"] = now
+            sh["path"].append((now - sh["first"], c["price_sol"], c["complete"]))
+            if (c["complete"] or now - sh["first"] >= SHADOW_SECONDS) and len(sh["path"]) >= 2:
+                self._finish_shadow(bot, mint, sh)
+
+        # forget curves nobody needs any more
+        live = {m for (_sid, m) in self.pending} | set(held) | set(self.shadow)
         for mint in list(self.curve_of):
-            if mint not in self.pending and mint not in runner.broker.positions:
+            if mint not in live:
                 self.curve_of.pop(mint, None)
+
+    def _finish_shadow(self, bot, mint: str, sh: dict) -> None:
+        self.shadow.pop(mint, None)
+        path = sh["path"]
+        if len(path) < 2:
+            return
+        p0 = path[0][1]
+        above = (p0 / sh["launch_px"] - 1) * 100 if sh["launch_px"] else 0.0
+        bot.store.log_shadow({
+            "ts": sh["t0"], "mint": mint, "symbol": sh["symbol"], "dev_sol": sh["dev_sol"],
+            "delay_s": sh["first"] - sh["t0"], "above_pct": above, "v_sol": 0.0,
+            "hour": time.gmtime(sh["t0"]).tm_hour, "results": simulate_exits(path),
+        })
+        self.shadowed += 1
 
     def info(self) -> dict:
         return {"status": self.status, "seen": self.seen, "passed": self.passed, "skipped": self.skipped,
-                "missed": self.missed, "pending": len(self.pending), "recent": list(self.recent)}
+                "missed": self.missed, "pending": len(self.pending), "shadow_live": len(self.shadow),
+                "shadowed": self.shadowed, "recent": list(self.recent)}

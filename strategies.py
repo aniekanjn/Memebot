@@ -94,6 +94,14 @@ STRATEGIES: list[StrategySpec] = [
             "rug_liquidity_drop_pct": 60, "sim_fee_pct": 3.0,         # Pump.fun fee + slippage + tip
         },
     ),
+    StrategySpec(
+        id="launch_learned",
+        name="Launch sniper, learned",
+        summary="Uses the launch rule that made money on newer launches it was not chosen on. Sits idle until such a rule exists. Re-checked every 10 minutes.",
+        evidence="Learned from this bot's own shadow tests of every launch. Can still stop working: re-checked constantly.",
+        kind="launch",
+        overrides={"position_size_pct": 1.0, "max_open_positions": 10, "rug_liquidity_drop_pct": 60, "sim_fee_pct": 3.0},
+    ),
 ]
 
 BY_ID = {s.id: s for s in STRATEGIES}
