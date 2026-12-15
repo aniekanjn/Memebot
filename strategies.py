@@ -97,12 +97,13 @@ STRATEGIES: list[StrategySpec] = [
     StrategySpec(
         id="launch_scalp",
         name="Launch scalper",
-        summary="Buys new Pump.fun coins seconds after launch like the Launch sniper (creator bought 1+ SOL), but takes a small profit fast: sells as soon as the price is up 7% (about +2% after fees). Stop-loss at −14%, out after 5 minutes.",
-        evidence="Your idea: many small, fast wins instead of rare +30% ones. A price rise under about 5% loses money after Pump.fun's fee and tip, so +7% is the smallest target that pays. A +2% win against a −14% stop (about −18% after fees) needs roughly 89 wins in every 100 trades to break even. Not yet proven to profit.",
+        summary="Watches new Pump.fun coins (creator bought 1+ SOL) for up to 60 seconds and buys only once the price starts rising: 0.5+ SOL of net buying in the last 6 seconds and a higher price than the read before. Sells at +7% (about +2% after fees), stop-loss −21%, out after 5 minutes.",
+        evidence="Your idea: many small, fast wins. Buying at launch often catches the top of the first jump, so it waits for buying to pick up. A +2% win against a −21% stop (about −25% after fees) needs roughly 91 wins in every 100 trades to break even. Not yet proven to profit.",
         kind="launch",
         overrides={
+            "launch_confirm_window_sec": 60, "launch_confirm_flow_sol": 0.5, "launch_confirm_secs": 6,
             "position_size_pct": 1.0, "max_open_positions": 10,
-            "stop_loss_pct": 14, "take_profits": [(1.07, 1.0)],
+            "stop_loss_pct": 21, "take_profits": [(1.07, 1.0)],
             "time_stop_min": 5, "time_stop_min_gain_pct": 100000,
             "rug_liquidity_drop_pct": 60, "sim_fee_pct": 2.25,
         },

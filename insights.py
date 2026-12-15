@@ -41,7 +41,8 @@ EXIT_GRID = [(tp, sl, tr, h) for tp in TAKE_PROFITS for sl in STOP_LOSSES for tr
              if not (tp is None and tr is None)]   # no take-profit needs a trailing stop
 
 # exits scored on every launch for the app's signal rows, but not searched by the rule finder
-SCALP_EXIT = (1.07, 0.86, None, 300)     # Launch scalper: +7% / −14%, 5 min
+SCALP_EXIT = (1.07, 0.79, None, 300)     # Launch scalper: +7% / −21%, 5 min
+RISE_WINDOW, RISE_SECS, RISE_FLOW = 60, 6, 0.5   # scalper waits up to 60 s for 0.5+ SOL of buying in 6 s
 EXTRA_EXITS = [SCALP_EXIT]
 
 DEV_MINS = [0.3, 1.0]
@@ -60,12 +61,26 @@ def exit_key(delay: int, tp, sl: float, trail, hold: int) -> str:
     return f"{delay}|{'-' if tp is None else f'{tp:g}'}|{sl:g}|{'-' if trail is None else f'{trail:g}'}|{hold}"
 
 
-def _exits_from(path: list[tuple], start: int) -> dict[tuple, float]:
+def _rise_index(path: list[tuple]) -> int | None:
+    """Where the scalper would buy: the read AFTER the first one (within 60 s) showing net buying of
+    0.5+ SOL over the last 6 s and a higher price than the read before."""
+    for i in range(1, len(path) - 1):
+        t = path[i][0]
+        if t > RISE_WINDOW or path[i][2]:
+            return None
+        win = [pt for pt in path[:i + 1] if pt[0] >= t - RISE_SECS - 0.5]
+        if _v(path[i]) - _v(win[0]) >= RISE_FLOW and _v(path[i]) > _v(path[i - 1]):
+            nxt = i + 1
+            return nxt if nxt < len(path) - 1 and not path[nxt][2] else None
+    return None
+
+
+def _exits_from(path: list[tuple], start: int, exits=None) -> dict[tuple, float]:
     """Net return of every exit rule when buying at path[start]."""
     t_in, p0 = path[start][0], path[start][1]
     entry = p0 * (1 + COST_PER_SIDE)
     out = {}
-    for tp, sl, trail, hold in EXIT_GRID + EXTRA_EXITS:
+    for tp, sl, trail, hold in (exits or EXIT_GRID + EXTRA_EXITS):
         exit_px = path[-1][1]
         peak = p0
         for pt in path[start + 1:]:
@@ -107,6 +122,9 @@ def simulate(path: list[tuple], dev_sol: float, launch_px: float) -> dict:
         }
         for (tp, sl, tr, hold), r in _exits_from(path, idx).items():
             results[exit_key(d, tp, sl, tr, hold)] = r
+    ri = _rise_index(path)
+    if ri is not None:
+        results[exit_key("rise", *SCALP_EXIT)] = _exits_from(path, ri, [SCALP_EXIT])[SCALP_EXIT]
     return {"feats": feats, "results": results}
 
 
@@ -186,6 +204,7 @@ def find_rule(rows: list[dict], min_train: int = 40, min_test: int = 25) -> dict
     krun = exit_key(60, None, 0.85, 0.25, 600)
     kmom = exit_key(60, 1.15, 0.85, None, 300)
     kscalp = exit_key(0, *SCALP_EXIT)
+    krise = exit_key("rise", *SCALP_EXIT)
 
     def f60(r):
         return r["feats"].get("60") or {}
@@ -193,7 +212,9 @@ def find_rule(rows: list[dict], min_train: int = 40, min_test: int = 25) -> dict
     signals = [
         ("Buy at once, out after 5 min (current)", lambda r: ck in r["results"], ck),
         ("Buy at once, out after 2 min (before)", lambda r: k2 in r["results"], k2),
-        ("Scalper: buy at once, +7% / −14%, 5 min", lambda r: kscalp in r["results"] and r["dev_sol"] >= 1.0, kscalp),
+        ("Scalper, buying at once: +7% / −21%, 5 min", lambda r: kscalp in r["results"] and r["dev_sol"] >= 1.0, kscalp),
+        ("Scalper, buying only once it rises: +7% / −21%, 5 min",
+         lambda r: krise in r["results"] and r["dev_sol"] >= 1.0, krise),
         ("Wait 60 s, any coin", lambda r: k60 in r["results"], k60),
         ("Wait 60 s, creator did not dump", lambda r: k60 in r["results"] and not f60(r).get("dumped"), k60),
         ("Wait 60 s, no dump, let winners run (−15% stop, trailing 25%)",

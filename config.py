@@ -98,6 +98,9 @@ class Settings:
     launch_mode: str = "launch"              # "launch": decide at launch; "momentum": scan young coins for a setup
     momentum_min_age_sec: float = 60
     momentum_max_age_sec: float = 300
+    launch_confirm_window_sec: float | None = None   # wait up to this long for the price to start rising
+    launch_confirm_flow_sol: float = 0.5             # net SOL bought over the last launch_confirm_secs
+    launch_confirm_secs: float = 6
     trail_activate_mult: float | None = None   # trailing stop switches on once price reaches entry x this
 
     # Paper-trading costs, per buy and per sell. Research measured 4-10% per round trip

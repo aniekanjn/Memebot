@@ -198,6 +198,23 @@ class LaunchDesk:
             ev["_hist"] = [h for h in ev["_hist"] if now - h[0] <= 12]
             if now < ev["_ready"] and not c["complete"]:
                 continue        # still waiting out the first minute
+            rs0 = r.settings()
+            if rs0.launch_confirm_window_sec and not c["complete"] and not ev.get("_confirmed"):
+                # buy only once the coin is actually rising: net buying over the last few seconds
+                # and the latest read higher than the one before. The buy fills at the NEXT read.
+                h = ev["_hist"]
+                win = [x for x in h if now - x[0] <= rs0.launch_confirm_secs + 0.5]
+                flow = h[-1][1] - win[0][1] if len(win) >= 2 else 0.0
+                rising = len(h) >= 2 and h[-1][1] > h[-2][1]
+                if flow >= rs0.launch_confirm_flow_sol and rising:
+                    ev["_confirmed"], ev["_rise_flow"] = True, flow
+                    entry["result"] = f"Rising ({flow:+.2f} SOL in {rs0.launch_confirm_secs:g} s), buying…"
+                elif now - ev["_decided"] >= rs0.launch_confirm_window_sec:
+                    self.pending.pop((sid, mint), None)
+                    entry["result"] = f"Skipped: never started rising within {rs0.launch_confirm_window_sec:g} s"
+                else:
+                    entry["result"] = "Waiting for the price to start rising…"
+                continue
             self.pending.pop((sid, mint), None)
             if c["complete"] or not sol_usd:
                 entry["result"] = "Missed: " + ("already graduated" if c["complete"] else "waiting for the SOL price")
@@ -240,6 +257,9 @@ class LaunchDesk:
             if ev.get("_momentum"):
                 entry["result"] = (f"Bought at {now - ev['_launched']:.0f}s old with {real:.1f} SOL in the curve, "
                                    f"{ev['_flow']:+.2f} SOL of buying in the last 10 s")
+            elif ev.get("_confirmed"):
+                entry["result"] = (f"Bought {now - ev['_decided']:.0f}s after launch while rising "
+                                   f"({ev['_rise_flow']:+.2f} SOL of buying), {above:+.0f}% above launch price")
             else:
                 entry["result"] = (f"Bought {now - ev['_decided']:.0f}s after launch, {above:+.0f}% above launch price"
                                    + (f", {inflow:+.1f} SOL flowed in" if rs.launch_delay_sec else ""))

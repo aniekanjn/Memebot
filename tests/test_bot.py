@@ -1266,8 +1266,8 @@ def test_launch_scalper_takes_small_profit_fast():
     assert out == [(1.0, "take-profit 1.07x")]
     pos2 = Position(mint="SD", symbol="SD", entry_price=1.0, tokens=100, cost_sol=0.05, opened_at=0,
                     entry_liquidity_usd=0)
-    assert exit_actions(pos2, 0.88, 0, 20, s) == []                      # −12%: still holding
-    assert "stop-loss" in exit_actions(pos2, 0.85, 0, 30, s)[0][1]       # −15%: past the −14% stop
+    assert exit_actions(pos2, 0.82, 0, 20, s) == []                      # −18%: still holding
+    assert "stop-loss" in exit_actions(pos2, 0.78, 0, 30, s)[0][1]       # −22%: past the −21% stop
     pos3 = Position(mint="SE", symbol="SE", entry_price=1.0, tokens=100, cost_sol=0.05, opened_at=0,
                     entry_liquidity_usd=0)
     assert "time stop" in exit_actions(pos3, 0.95, 0, 301, s)[0][1]
@@ -1289,3 +1289,57 @@ def test_app_data_stays_valid_json_with_one_recorded_launch(tmp_path):
     text = payload.decode()
     assert "Infinity" not in text and "NaN" not in text
     json.loads(text, parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)))
+
+
+def test_scalper_waits_until_the_price_rises(monkeypatch, tmp_path):
+    import bot as botmod
+    import launch as launchmod
+    curves = {}
+
+    async def fake_read(keys):
+        return {k: dict(curves[k]) for k in keys if k in curves}
+
+    monkeypatch.setattr(launchmod, "read_curves", fake_read)
+    b = botmod.Bot(S(db_path=str(tmp_path / "sc.db")))
+    b.sol_usd = 100.0
+    b.s.strategy_enabled = {k: k == "launch_scalp" for k in ("launch", "launch_survivor", "launch_learned",
+                                                              "launch_runner", "launch_momentum", "launch_scalp")}
+    r, d = b.runners["launch_scalp"], b.launch_desk
+    clock = [1000.0]
+    monkeypatch.setattr(launchmod.time, "time", lambda: clock[0])
+
+    def launch(mint):
+        b.on_new_token(_launch_ev(mint, dev=1.5))
+        curves["CURVE_" + mint] = {"price_sol": 3e-8, "v_sol": 31.0, "real_sol": 1, "complete": False, "mcap_sol": 30}
+
+    def tick(mint, v):
+        clock[0] += 2
+        curves["CURVE_" + mint].update(v_sol=v, price_sol=3e-8 * (v / 31) ** 2)
+        asyncio.run(d.cycle(b, b.launch_runners()))
+
+    launch("UP")
+    tick("UP", 31.0)
+    tick("UP", 30.8)                                                     # falling: keep waiting
+    assert ("launch_scalp", "UP") in d.pending and not r.broker.positions
+    tick("UP", 31.1)
+    tick("UP", 31.6)                                                     # +0.8 SOL in ~6 s and rising
+    assert not r.broker.positions and d.pending[("launch_scalp", "UP")]["_confirmed"]
+    tick("UP", 31.9)                                                     # fills at the next read
+    assert "UP" in r.broker.positions and "while rising" in d.recent[0]["result"]
+
+    launch("FLAT")
+    for _ in range(31):                                                  # 62 s of nothing
+        tick("FLAT", 31.0)
+    assert ("launch_scalp", "FLAT") not in d.pending and "FLAT" not in r.broker.positions
+    assert "never started rising" in d.recent[0]["result"]
+
+
+def test_simulate_scores_the_rising_entry():
+    import insights
+    path = [(0, 1.0, False, 31.0), (2, 0.98, False, 30.9), (4, 1.0, False, 31.0), (6, 1.05, False, 31.6),
+            (8, 1.06, False, 31.7), (10, 1.2, False, 33.0), (300, 1.0, False, 31.0)]
+    r = insights.simulate(path, dev_sol=1.5, launch_px=1.0)["results"]
+    c = insights.COST_PER_SIDE
+    k = insights.exit_key("rise", *insights.SCALP_EXIT)
+    # rise seen at t=6 (+0.7 SOL since t=0, higher than t=4): buys at t=8 (1.06), sells at 1.2 (>= +7%)
+    assert abs(r[k] - (1.2 * (1 - c) / (1.06 * (1 + c)) - 1)) < 1e-12
