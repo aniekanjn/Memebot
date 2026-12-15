@@ -244,6 +244,10 @@ class ShortRunner:
         return self.base.strategy_enabled.get(self.spec.id, True)
 
     def settings(self):
+        # your Money settings apply to the shorts too
+        self.rules.position_size_pct = self.base.position_size_pct
+        self.rules.max_open = self.base.max_open_positions
+        self.rules.daily_loss_limit_pct = self.base.daily_loss_limit_pct
         return self.base
 
     # ---------- saved state ----------
@@ -270,6 +274,7 @@ class ShortRunner:
 
     # ---------- one cycle: update, exit, enter ----------
     async def cycle(self, bot) -> None:
+        self.settings()
         now = time.time()
         try:
             markets = await self.data.markets()

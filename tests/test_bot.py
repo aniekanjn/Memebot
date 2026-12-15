@@ -1647,3 +1647,25 @@ def test_best_of_research_skips_serial_and_big_creators(monkeypatch, tmp_path):
     assert {m for (sid, m) in d.pending if sid == "launch_best"} == {"OK", "SER"}
     tick(52.5)
     assert set(r.broker.positions) == {"OK", "SER"}  # SER was the creator's first launch at the time
+
+
+def test_money_settings_apply_to_every_strategy(tmp_path):
+    import bot as botmod
+    from server import App
+    b = botmod.Bot(S(db_path=str(tmp_path / "money.db")))
+    app = App(b, env_path=str(tmp_path / ".env"))
+    ok, _ = app.apply_settings({"POSITION_SIZE_PCT": "7", "MAX_OPEN_POSITIONS": "3", "DAILY_LOSS_LIMIT_PCT": "12"})
+    assert ok
+    for sid in REAL_IDS:
+        r = b.runners[sid]
+        if sid == "short_memes":
+            r.settings()
+            assert (r.rules.position_size_pct, r.rules.max_open, r.rules.daily_loss_limit_pct) == (7, 3, 12)
+        else:
+            s = r.settings()
+            assert (s.position_size_pct, s.max_open_positions, s.daily_loss_limit_pct) == (7, 3, 12), sid
+            assert r.broker.position_size_sol() == round(r.broker.balance_sol * 0.07, 6) or \
+                abs(r.broker.position_size_sol() - r.broker.balance_sol * 0.07) < 1e-6
+    env = (tmp_path / ".env").read_text()
+    assert "POSITION_SIZE_PCT=7" in env and "MAX_OPEN_POSITIONS=3" in env
+    assert {f["key"]: f["value"] for f in app.settings_payload()}["POSITION_SIZE_PCT"] == 7

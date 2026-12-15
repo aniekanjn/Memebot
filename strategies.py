@@ -63,7 +63,6 @@ STRATEGIES: list[StrategySpec] = [
         kind="launch",
         overrides={
             "launch_confirm_window_sec": 180, "launch_confirm_flow_sol": 0.5, "launch_confirm_secs": 6,
-            "position_size_pct": 1.0, "max_open_positions": 10,
             "stop_loss_pct": 21, "take_profits": [(1.14, 1.0)],
             "time_stop_min": 5, "time_stop_min_gain_pct": 100000,
             "rug_liquidity_drop_pct": 60, "sim_fee_pct": 2.25,
@@ -78,7 +77,6 @@ STRATEGIES: list[StrategySpec] = [
         overrides={
             "launch_delay_sec": 60, "launch_min_dev_sol": 0.3, "launch_max_dev_sol": 2.0,
             "launch_max_creator_launches": 1, "launch_min_inflow_sol": 1.0, "launch_require_no_dump": True,
-            "position_size_pct": 1.0, "max_open_positions": 10,
             "stop_loss_pct": 20, "take_profits": [],
             "trailing_stop_pct": 25, "trail_activate_mult": 1.2,
             "time_stop_min": 10, "time_stop_min_gain_pct": 100000,
@@ -94,7 +92,6 @@ STRATEGIES: list[StrategySpec] = [
         overrides={
             "launch_mode": "momentum", "momentum_min_age_sec": 60, "momentum_max_age_sec": 300,
             "launch_min_real_sol": 19.0, "launch_max_real_sol": 80.0, "launch_min_recent_flow": 0.25,
-            "position_size_pct": 1.0, "max_open_positions": 10,
             "stop_loss_pct": 18, "take_profits": [(1.08, 1.0)], "trailing_stop_pct": 22,
             "time_stop_min": 6, "time_stop_min_gain_pct": 100000,
             "rug_liquidity_drop_pct": 60, "sim_fee_pct": 2.25,
@@ -110,7 +107,6 @@ STRATEGIES: list[StrategySpec] = [
             "launch_mode": "momentum", "momentum_min_age_sec": 60, "momentum_max_age_sec": 300,
             "launch_min_real_sol": 19.0, "launch_max_real_sol": 80.0, "launch_min_recent_flow": 0.25,
             "launch_max_dev_sol": 2.0, "launch_max_creator_launches": 1,
-            "position_size_pct": 1.0, "max_open_positions": 10,
             "stop_loss_pct": 15, "take_profits": [(1.15, 1.0)],
             "time_stop_min": 6, "time_stop_min_gain_pct": 100000,
             "rug_liquidity_drop_pct": 60, "sim_fee_pct": 2.25,
@@ -122,7 +118,7 @@ STRATEGIES: list[StrategySpec] = [
         summary="Uses the launch rule that made money on newer launches it was not chosen on. Sits idle until such a rule exists. Re-checked every 20 minutes.",
         evidence="Learned from this bot's own shadow tests of every launch. Can still stop working: re-checked constantly.",
         kind="launch",
-        overrides={"position_size_pct": 1.0, "max_open_positions": 10, "rug_liquidity_drop_pct": 60, "sim_fee_pct": 2.25},
+        overrides={"rug_liquidity_drop_pct": 60, "sim_fee_pct": 2.25},
     ),
 ]
 
