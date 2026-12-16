@@ -372,7 +372,7 @@ class LaunchDesk:
             rs = r.settings()
             if rs.launch_mode != "momentum" or not r.enabled or bot.paused:
                 continue
-            for mint, sh in self.shadow.items():
+            for mint, sh in list(self.shadow.items()):     # a copy: new launches can arrive while we wait
                 if (r.spec.id, mint) in self.pending or mint in r.traded or not sh["path"]:
                     continue
                 age = now - sh["t0"]

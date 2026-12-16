@@ -303,10 +303,21 @@ class Bot:
             self.dead_day, self.dead_dropped = today, 0
         self.dead_dropped += 1
 
+    async def _safe(self, what: str, coro) -> None:
+        """Run one cycle of a background loop. An unexpected error is logged and the loop carries
+        on with its next cycle, instead of stopping the whole bot."""
+        try:
+            await coro
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            self.loop_errors = getattr(self, "loop_errors", 0) + 1
+            log.exception("Error in the %s loop (the bot keeps running)", what)
+
     async def scan(self):
         while True:
             await asyncio.sleep(self.s.recheck_every_sec)
-            await self.scan_once()
+            await self._safe("scan", self.scan_once())
 
     async def scan_once(self):
         now = time.time()
@@ -424,7 +435,7 @@ class Bot:
     async def manage(self):
         while True:
             await asyncio.sleep(self.s.price_poll_sec)
-            await self.manage_once()
+            await self._safe("price check", self.manage_once())
 
     async def manage_once(self):
         held = sorted({mint for r in self.spot_runners() for mint in r.broker.positions})
@@ -493,7 +504,7 @@ class Bot:
     async def launch_loop(self):
         while True:
             await asyncio.sleep(2)
-            await self.launch_desk.cycle(self, self.launch_runners())
+            await self._safe("launch", self.launch_desk.cycle(self, self.launch_runners()))
 
     def refresh_rule(self) -> dict:
         """Re-run the rule finder on the shadow tests and update the learned strategy."""
@@ -549,7 +560,7 @@ class Bot:
         while True:
             for r in self.short_runners():
                 if r.enabled:
-                    await r.cycle(self)
+                    await self._safe("shorts", r.cycle(self))
             await asyncio.sleep(60)
 
     async def open_short(self, r, coin: str, px: float, book: dict | None = None):
@@ -580,18 +591,24 @@ class Bot:
     async def track_equity(self):
         n = 0
         while True:
-            ts = round(time.time())
-            for r in self.runners.values():
-                r.equity_history.append((ts, round(self.equity(r), 6)))
-            n += 1
-            self.save_state()  # every minute, so a restart loses at most a minute of tracking
+            try:
+                ts = round(time.time())
+                for r in self.runners.values():
+                    r.equity_history.append((ts, round(self.equity(r), 6)))
+                n += 1
+                self.save_state()  # every minute, so a restart loses at most a minute of tracking
+            except Exception:
+                log.exception("Saving state failed; trying again in a minute")
             await asyncio.sleep(60)
 
     async def status(self):
         while True:
             await asyncio.sleep(600)
-            lines = [f"{r.spec.name}: {self.equity(r):.3f} SOL" for r in self.runners.values() if r.enabled]
-            await self.notify.send("Status\n" + "\n".join(lines))
+            try:
+                lines = [f"{r.spec.name}: {self.equity(r):.3f} SOL" for r in self.runners.values() if r.enabled]
+                await self.notify.send("Status\n" + "\n".join(lines))
+            except Exception:
+                log.exception("Status message failed")
 
     def snapshot(self) -> dict:
         """Everything the app shows, in one JSON-friendly dict."""

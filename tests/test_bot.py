@@ -1827,3 +1827,54 @@ def test_trade_stats_and_socials_parsing(monkeypatch):
     soc = asyncio.run(launchmod.read_socials("https://cf-ipfs.com/ipfs/QmABC"))
     assert soc == {"telegram": True, "twitter": False, "website": True}
     assert asyncio.run(launchmod.read_socials("")) is None
+
+
+def test_new_launch_during_checklist_wait_does_not_crash(monkeypatch, tmp_path):
+    import bot as botmod
+    import launch as launchmod
+    curves = {}
+
+    async def fake_read(keys):
+        return {k: dict(curves[k]) for k in keys if k in curves}
+
+    b = botmod.Bot(S(db_path=str(tmp_path / "race.db")))
+    n = [0]
+
+    async def socials(uri):
+        # while the checklist waits on the internet, a brand-new coin launches
+        n[0] += 1
+        b.on_new_token(_launch_ev(f"LATE{n[0]}", dev=1.0))
+        return {"telegram": True, "twitter": False, "website": False}
+
+    async def stats(curve):
+        return {"trades": 20, "bundle": 0}
+
+    monkeypatch.setattr(launchmod, "read_curves", fake_read)
+    monkeypatch.setattr(launchmod, "read_socials", socials)
+    monkeypatch.setattr(launchmod, "read_trade_stats", stats)
+    b.sol_usd = 100.0
+    b.s.book_rules = False
+    b.s.strategy_enabled = {k: k == "launch_best" for k in ("launch", "launch_survivor", "launch_learned",
+                                                            "launch_momentum", "launch_scalp", "launch_best")}
+    for m in ("A1", "A2"):
+        ev = _launch_ev(m, dev=1.0)
+        ev["traderPublicKey"] = "c" + m
+        b.on_new_token(ev)
+        curves["CURVE_" + m] = {"price_sol": 3e-8, "v_sol": 40.0, "real_sol": 10, "complete": False, "mcap_sol": 30}
+        b.launch_desk.shadow[m]["t0"] -= 90
+    for v in (40.0, 52.0):
+        for m in ("A1", "A2"):
+            curves["CURVE_" + m].update(v_sol=v, price_sol=3e-8 * (v / 30) ** 2)
+        asyncio.run(b.launch_desk.cycle(b, b.launch_runners()))      # used to raise RuntimeError
+    assert n[0] >= 2 and "LATE1" in b.launch_desk.shadow
+
+
+def test_a_loop_error_does_not_stop_the_bot(tmp_path):
+    import bot as botmod
+    b = botmod.Bot(S(db_path=str(tmp_path / "safe.db")))
+
+    async def boom():
+        raise RuntimeError("unexpected")
+
+    asyncio.run(b._safe("launch", boom()))           # logged, not raised
+    assert b.loop_errors == 1
