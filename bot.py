@@ -29,6 +29,7 @@ from paper import PaperBroker
 from server import App
 from sources import FEED, DexScreener, GeckoCandles, RugCheck, graduations
 from storage import Store
+import goal
 import insights
 import patterns
 from launch import LaunchDesk, read_curves
@@ -154,6 +155,8 @@ class Bot:
         self.paused = False
         self.started_at = time.time()
         self.launch_desk = LaunchDesk()
+        self.auto_paused: dict[str, dict] = {}     # strategy -> {"ts", "reason"}: paused by the goal check
+        self.goal: dict = {}
         self.insights: dict = {}
         self.dead_dropped = 0
         self.dead_day = time.strftime("%Y-%m-%d")
@@ -201,6 +204,7 @@ class Bot:
             "rejections": list(self.rejections),
             "dead": [self.dead_day, self.dead_dropped],
             "learned_rule": self.runners["launch_learned"].dynamic if "launch_learned" in self.runners else None,
+            "auto_paused": self.auto_paused,
             "launch_curves": {m: k for m, k in self.launch_desk.curve_of.items()
                               if any(m in r.broker.positions for r in self.launch_runners())},
             "saved_at": time.time(),
@@ -242,6 +246,9 @@ class Bot:
                 self.runners["launch_learned"].dynamic = lr
             if st.get("dead"):
                 self.dead_day, self.dead_dropped = st["dead"]
+            self.auto_paused = {k: v for k, v in (st.get("auto_paused") or {}).items() if k in self.runners}
+            for sid in self.auto_paused:
+                self.s.strategy_enabled[sid] = False
             self.last_prices = st.get("last_prices", {})
             self.sol_usd = st.get("sol_usd", 0.0)
             if "start_balance" in st:
@@ -256,6 +263,9 @@ class Bot:
             self.runners[sid] = self._make_runner(spec, self.s)
         self.watchlist.clear()
         self.launch_desk = LaunchDesk()
+        for sid in self.auto_paused:                 # a reset gives paused strategies a fresh start
+            self.s.strategy_enabled[sid] = True
+        self.auto_paused.clear()
         self.rejections.clear()
         self.last_prices.clear()
         self.store.db.execute("DELETE FROM trades")
@@ -302,6 +312,35 @@ class Bot:
         if today != self.dead_day:
             self.dead_day, self.dead_dropped = today, 0
         self.dead_dropped += 1
+
+    def check_goal(self, now: float | None = None) -> dict:
+        """Measure every strategy against +10% in 4 hours; pause the hopeless ones."""
+        now = now or time.time()
+        rows = []
+        for sid, r in self.runners.items():
+            m = goal.measure(list(r.equity_history) + [(now, self.equity(r))], now)
+            st = report.summarize(self.s.db_path, sid)
+            reason = goal.should_pause(sid, m, st.get("closed", 0)) if r.enabled else None
+            running = [x for x in self.runners.values() if x.enabled and x.spec.id not in goal.NEVER_PAUSE]
+            if reason and len(running) > goal.KEEP_RUNNING:
+                self.s.strategy_enabled[sid] = False
+                self.auto_paused[sid] = {"ts": now, "reason": reason}
+                log.warning("Paused %s: %s", r.spec.name, reason)
+            rows.append({"id": sid, "name": r.spec.name, "enabled": r.enabled, **m,
+                         "paused_reason": (self.auto_paused.get(sid) or {}).get("reason")})
+        rows.sort(key=lambda x: (x["last_4h"] is None, -(x["last_4h"] or 0)))
+        self.goal = {"goal_pct": goal.GOAL_PCT, "window_h": goal.WINDOW_MIN / 60, "rows": rows,
+                     "reached_twice": [x["name"] for x in rows if x["hits"] >= 2], "checked_at": now}
+        return self.goal
+
+    async def goal_loop(self):
+        await asyncio.sleep(30)
+        while True:
+            try:
+                await asyncio.to_thread(self.check_goal)
+            except Exception:
+                log.exception("Goal check failed")
+            await asyncio.sleep(600)
 
     async def _safe(self, what: str, coro) -> None:
         """Run one cycle of a background loop. An unexpected error is logged and the loop carries
@@ -679,6 +718,7 @@ class Bot:
             "update": self.updater.info(),
             "launch": self.launch_desk.info(),
             "insights": self.insights,
+            "goal": self.goal,
             "exits_override": {"tp": self.s.all_take_profit_pct or None, "sl": self.s.all_stop_loss_pct or None},
             "short_watch": short_watch,
             "short_status": short_status,
@@ -692,7 +732,7 @@ class Bot:
         try:
             await asyncio.gather(self.listen(), self.scan(), self.manage(), self.status(), self.track_equity(),
                                  self.shorts_loop(), self.launch_loop(), self.insights_loop(),
-                                 self.updater.loop())
+                                 self.updater.loop(), self.goal_loop())
         finally:
             self.save_state()  # also save when you stop the bot with Ctrl+C
             log.info("Saved %d coin(s) on the watchlist", len(self.watchlist))

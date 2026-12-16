@@ -245,6 +245,9 @@
     <div class="chart-note"><span id="chartFrom"></span><span>now</span></div>
     <p class="about" id="about"></p>
 
+    <h2>Goal: +10% in 4 hours</h2>
+    <div class="sheet" id="goal"></div>
+
     <h2>Strategies compared</h2>
     <div class="sheet" id="leaderboard"></div>
 
@@ -404,6 +407,7 @@ function render() {
   const wb = $("watchBadge"); wb.hidden = !s.watch_total; wb.textContent = s.watch_total;
 
   renderUpdate(s);
+  renderGoal(s);
   if (view === "home") renderHome(s);
   if (view === "watch") renderWatch(s);
   if (view === "history") renderHistory(s);
@@ -516,6 +520,22 @@ document.addEventListener("click", (e) => {
   if (state) render();
   if (b.classList.contains("lb")) window.scrollTo({ top: 0, behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
 });
+
+function renderGoal(s) {
+  const g = s.goal || {};
+  if (!g.rows || !g.rows.length) { $("goal").innerHTML = `<div class="row"><span class="s">Checking every strategy against the goal. The first result shows a minute after the bot starts.</span></div>`; return; }
+  const p1 = (v) => v == null ? "–" : (v >= 0 ? "+" : "−") + Math.abs(v).toFixed(1) + "%";
+  const head = g.reached_twice && g.reached_twice.length
+    ? `Reached twice: ${esc(g.reached_twice.join(", "))}.`
+    : "No strategy has reached +10% in 4 hours twice yet. The bot keeps testing rules and exits every 20 minutes and pauses strategies that show no chance of getting there.";
+  $("goal").innerHTML = `<div class="row"><span class="s">${head}</span></div>` + g.rows.map((x) => {
+    const hours = Math.min(4, (x.minutes || 0) / 60);
+    const cls = x.last_4h == null ? "" : x.last_4h >= g.goal_pct ? "up" : x.last_4h >= 0 ? "" : "down";
+    const sub = x.paused_reason ? `Paused automatically: ${esc(x.paused_reason)}. Switch it back on in Settings if you want.`
+      : `Best 4 hours today ${p1(x.best_4h)}. Reached the goal ${x.hits} time${x.hits === 1 ? "" : "s"}.${hours < 4 ? ` Only ${hours.toFixed(1)} hours of history so far.` : ""}`;
+    return `<div class="row"><span class="t" style="font-weight:500">${esc(x.name)}</span><span class="r num ${cls}">${p1(x.last_4h)}</span><span class="s num">${x.enabled ? "Last 4 hours. " : ""}${sub}</span></div>`;
+  }).join("");
+}
 
 function renderWatch(s) {
   $("watchCount").textContent = s.watch_total || "";

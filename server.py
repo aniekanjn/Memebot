@@ -163,6 +163,8 @@ class App:
             setattr(s, attr, val)
         for key, (sid, on) in toggles.items():
             s.strategy_enabled[sid] = on
+            if on:
+                self.bot.auto_paused.pop(sid, None)     # you switched it back on: your choice wins
         self.bot.updater.auto = s.auto_update
         self.bot.notify.token = s.telegram_bot_token
         self.bot.notify.chat_id = s.telegram_chat_id

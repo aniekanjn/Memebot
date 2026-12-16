@@ -1878,3 +1878,42 @@ def test_a_loop_error_does_not_stop_the_bot(tmp_path):
 
     asyncio.run(b._safe("launch", boom()))           # logged, not raised
     assert b.loop_errors == 1
+
+
+def test_goal_measures_4_hour_changes():
+    import goal
+    t0 = 1_000_000.0
+    hist = [(t0 + i * 60, 5.0) for i in range(240)]                       # flat 4 hours
+    hist += [(t0 + (240 + i) * 60, 5.0 * (1 + 0.12 * i / 239)) for i in range(240)]   # +12% next 4 hours
+    m = goal.measure(hist, hist[-1][0])
+    assert abs(m["last_4h"] - 12.0) < 0.2 and m["best_4h"] >= 11.9 and m["hits"] == 1
+    hist += [(t0 + (480 + i) * 60, 5.6 * (1 + 0.11 * i / 239)) for i in range(240)]   # +11% again
+    assert goal.measure(hist, hist[-1][0])["hits"] == 2
+    assert goal.measure(hist[:1], t0)["last_4h"] is None
+
+
+def test_goal_pauses_only_hopeless_strategies(tmp_path):
+    import goal
+    import bot as botmod
+    from server import App
+    b = botmod.Bot(S(db_path=str(tmp_path / "g.db")))
+    now = time.time()
+    day = [(now - (1440 - i) * 60, 5.0 * (1 - 0.06 * i / 1440)) for i in range(1440)]   # slow bleed, -6%
+    b.runners["launch_scalp"].equity_history.extend(day)
+    b.runners["launch_scalp"].broker.balance_sol = 4.7
+    for i in range(20):
+        b.store.log_trade(f"M{i}", "S", "buy", 1, 1, 0.05, 0.0, "", strategy="launch_scalp")
+        b.store.log_trade(f"M{i}", "S", "sell", 1, 1, 0.04, -0.01, "", strategy="launch_scalp")
+    good = [(now - (1440 - i) * 60, 5.0 * (1 + 0.05 * i / 1440)) for i in range(1440)]
+    b.runners["launch_momentum"].equity_history.extend(good)
+    g = b.check_goal(now)
+    assert not b.runners["launch_scalp"].enabled and "out of reach" in b.auto_paused["launch_scalp"]["reason"]
+    assert b.runners["launch_momentum"].enabled and b.runners["launch_learned"].enabled
+    assert any(r["id"] == "launch_scalp" and r["paused_reason"] for r in g["rows"])
+    b.save_state()
+    b2 = botmod.Bot(b.s)
+    assert not b2.runners["launch_scalp"].enabled                       # stays paused after a restart
+    app = App(b2, env_path=str(tmp_path / ".env"))
+    ok, _ = app.apply_settings({"STRATEGY_LAUNCH_SCALP": "1"})
+    assert ok and b2.runners["launch_scalp"].enabled and "launch_scalp" not in b2.auto_paused
+    assert goal.should_pause("launch_scalp", {"minutes": 60, "day": -9, "best_4h": 0}, 30) is None   # too early
