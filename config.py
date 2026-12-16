@@ -102,6 +102,9 @@ class Settings:
     launch_confirm_flow_sol: float = 0.5             # net SOL bought over the last launch_confirm_secs
     launch_confirm_secs: float = 6
     # rules from "Candlesticks, Fibonacci, and Chart Pattern Trading Tools": no trade without one of its patterns
+    # your exits for EVERY strategy (0 = let each strategy use its own)
+    all_take_profit_pct: float = 75.0
+    all_stop_loss_pct: float = 15.0
     book_rules: bool = True
     book_wait_sec: float = 120        # launch coins: how long to wait for a pattern before giving up
     book_candle_sec: float = 10       # launch coins: candle length built from price reads
@@ -159,6 +162,8 @@ class Settings:
         s.rug_liquidity_drop_pct = _f("RUG_LIQUIDITY_DROP_PCT", s.rug_liquidity_drop_pct)
         s.price_poll_sec = _i("PRICE_POLL_SEC", s.price_poll_sec)
         s.sim_fee_pct = _f("COST_PER_TRADE_PCT", s.sim_fee_pct)
+        s.all_take_profit_pct = _f("ALL_TAKE_PROFIT_PCT", s.all_take_profit_pct)
+        s.all_stop_loss_pct = _f("ALL_STOP_LOSS_PCT", s.all_stop_loss_pct)
         s.book_rules = os.getenv("BOOK_RULES", "1").strip().lower() in ("1", "true", "yes", "on")
         s.book_wait_sec = _f("BOOK_WAIT_SEC", s.book_wait_sec)
         for key, val in os.environ.items():

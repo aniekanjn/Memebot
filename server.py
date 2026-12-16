@@ -26,6 +26,12 @@ STATIC = {
 
 # env key, attribute, type, label, help, group
 SETTINGS = [
+    ("ALL_TAKE_PROFIT_PCT", "all_take_profit_pct", float, "Take-profit for every strategy (%)",
+     "Sell everything once a trade is up this much. Overrides each strategy's own take-profit and the automatic tuning. 0 = let each strategy use its own.",
+     "Exits for every strategy"),
+    ("ALL_STOP_LOSS_PCT", "all_stop_loss_pct", float, "Stop-loss for every strategy (%)",
+     "Sell everything once a trade is down this much. Overrides each strategy's own stop-loss and the automatic tuning. 0 = let each strategy use its own.",
+     "Exits for every strategy"),
     ("BOOK_RULES", "book_rules", bool, "Only trade on a pattern from the book",
      "Every strategy waits for a Fibonacci correction, a candlestick reversal at a Fibonacci level, or a 3-point chart pattern (three rising valleys, double bottom; mirrored for shorts) from \u201cCandlesticks, Fibonacci, and Chart Pattern Trading Tools\u201d before it trades.",
      "Trading rules from the book"),
@@ -136,7 +142,7 @@ class App:
                     val = raw
                 else:
                     val = typ(float(raw)) if typ is int else typ(raw)
-                    if val < 0:
+                    if val < 0 or (attr in ("all_stop_loss_pct", "stop_loss_pct") and val >= 100):
                         raise ValueError
             except ValueError:
                 return False, f"Check “{label}”: {raw or 'empty'} is not a valid value."

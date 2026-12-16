@@ -248,6 +248,10 @@ class ShortRunner:
         self.rules.position_size_pct = self.base.position_size_pct
         self.rules.max_open = self.base.max_open_positions
         self.rules.daily_loss_limit_pct = self.base.daily_loss_limit_pct
+        if self.base.all_take_profit_pct and self.base.all_take_profit_pct > 0:
+            self.rules.take_profit_pct = self.base.all_take_profit_pct
+        if self.base.all_stop_loss_pct and self.base.all_stop_loss_pct > 0:
+            self.rules.stop_loss_pct = self.base.all_stop_loss_pct
         return self.base
 
     # ---------- saved state ----------

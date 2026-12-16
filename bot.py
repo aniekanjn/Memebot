@@ -105,6 +105,11 @@ class Runner:
             s = replace(s, **self.book_tune)
         if self.exit_tune:
             s = replace(s, **self.exit_tune)
+        # your Settings win over everything: same exits for every strategy
+        if self.base.all_take_profit_pct and self.base.all_take_profit_pct > 0:
+            s = replace(s, take_profits=[(1 + self.base.all_take_profit_pct / 100, 1.0)])
+        if self.base.all_stop_loss_pct and self.base.all_stop_loss_pct > 0:
+            s = replace(s, stop_loss_pct=self.base.all_stop_loss_pct)
         if hasattr(self, "broker"):
             self.broker.s = s
         return s
@@ -657,6 +662,7 @@ class Bot:
             "update": self.updater.info(),
             "launch": self.launch_desk.info(),
             "insights": self.insights,
+            "exits_override": {"tp": self.s.all_take_profit_pct or None, "sl": self.s.all_stop_loss_pct or None},
             "short_watch": short_watch,
             "short_status": short_status,
         }

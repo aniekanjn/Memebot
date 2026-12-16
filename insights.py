@@ -75,8 +75,9 @@ BOOK_GRID = [(10, 6), (10, 10), (10, 15), (20, 6), (20, 10), (20, 15)]
 BEST_EXIT = (1.15, 0.85, None, 360)             # Best of the research: +15% / −15%, 6 min
 SURV_EXIT = (None, 0.8, 0.25, 600)
 # Exit tuner: take-profit x stop-loss combinations replayed on each strategy's own entry
-SCALP_EXIT_GRID = [(tp, sl, None, 300) for tp in (1.08, 1.14, 1.2, 1.3) for sl in (0.9, 0.85, 0.79)]
-MOMO_EXIT_GRID = [(tp, sl, None, 360) for tp in (1.08, 1.12, 1.15, 1.2) for sl in (0.9, 0.85, 0.82)]              # Launch survivors: trailing 25% once up 20%, −20% stop, 10 min
+SCALP_EXIT_GRID = [(tp, sl, None, 300) for tp in (1.08, 1.14, 1.2, 1.3) for sl in (0.9, 0.85, 0.79)] + [(1.75, 0.85, None, 300)]
+MOMO_EXIT_GRID = [(tp, sl, None, 360) for tp in (1.08, 1.12, 1.15, 1.2) for sl in (0.9, 0.85, 0.82)] + [(1.75, 0.85, None, 360)]
+USER_SCALP_EXIT, USER_MOMO_EXIT = (1.75, 0.85, None, 300), (1.75, 0.85, None, 360)              # Launch survivors: trailing 25% once up 20%, −20% stop, 10 min
 
 
 def _book_ok_at(path: list[tuple], candle_sec: float = BOOK_CANDLE_SEC, swing: float = BOOK_SWING_PCT):
@@ -347,7 +348,10 @@ def find_rule(rows: list[dict], min_train: int = 40, min_test: int = 25) -> dict
     krb, kmb = exit_key("risebook", *SCALP_EXIT), exit_key("mombook", *MOMO_EXITS[0][0])
     kbest, kbestb = exit_key("best", *BEST_EXIT), exit_key("bestbook", *BEST_EXIT)
     best_ok = lambda r: r["dev_sol"] <= 2.0 and r["creator_n"] <= 1   # noqa: E731
+    ku_s, ku_m = exit_key("xtrb", *USER_SCALP_EXIT), exit_key("xtmb", *USER_MOMO_EXIT)
     signals += [
+        ("Your exits (+75% / −15%) on the scalper's buys, 5 min", lambda r: ku_s in r["results"] and r["dev_sol"] >= 1.0, ku_s),
+        ("Your exits (+75% / −15%) on momentum buys, 6 min", lambda r: ku_m in r["results"], ku_m),
         ("Best of the research: mid-curve, first-time creator, ≤2 SOL buy, +15% / −15%, 6 min",
          lambda r: kbest in r["results"] and best_ok(r), kbest),
         ("Best of the research, with book pattern", lambda r: kbestb in r["results"] and best_ok(r), kbestb),

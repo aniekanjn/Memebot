@@ -48,6 +48,7 @@ def test_app_has_seven_strategies():
 
 def S(**kw):
     s = Settings()
+    s.all_take_profit_pct = s.all_stop_loss_pct = 0   # most tests check each strategy's own exits
     for k, v in kw.items():
         setattr(s, k, v)
     return s
@@ -1716,3 +1717,28 @@ def test_stats_show_average_win_loss_and_break_even(tmp_path):
     out = report.summarize(str(tmp_path / "r.db"), "x")
     assert abs(out["avg_win_pct"] - 0.08) < 1e-9 and abs(out["avg_loss_pct"] + 0.22) < 1e-9
     assert abs(out["breakeven_win_rate"] - 0.22 / 0.30) < 1e-9 and out["win_rate"] == 0.75
+
+
+
+def test_same_exits_for_every_strategy(tmp_path):
+    import bot as botmod
+    from config import Settings
+    from server import App
+    assert (Settings().all_take_profit_pct, Settings().all_stop_loss_pct) == (75.0, 15.0)
+    b = botmod.Bot(S(db_path=str(tmp_path / "ex.db"), all_take_profit_pct=75.0, all_stop_loss_pct=15.0))
+    b.runners["launch_momentum"].exit_tune = {"take_profits": [(1.2, 1.0)], "stop_loss_pct": 10}   # tuner loses
+    for sid in REAL_IDS:
+        r = b.runners[sid]
+        if sid == "short_memes":
+            r.settings()
+            assert (r.rules.take_profit_pct, r.rules.stop_loss_pct) == (75.0, 15.0)
+        else:
+            s = r.settings()
+            assert s.take_profits == [(1.75, 1.0)] and s.stop_loss_pct == 15.0, sid
+    app = App(b, env_path=str(tmp_path / ".env"))
+    ok, _ = app.apply_settings({"ALL_TAKE_PROFIT_PCT": "0", "ALL_STOP_LOSS_PCT": "0"})
+    assert ok and b.runners["launch_scalp"].settings().take_profits == [(1.14, 1.0)]     # own exits again
+    assert b.runners["launch_momentum"].settings().stop_loss_pct == 10                  # tuner applies again
+    bad, msg = app.apply_settings({"ALL_STOP_LOSS_PCT": "120"})
+    assert not bad and "Stop-loss" in msg
+    assert b.snapshot()["exits_override"] == {"tp": None, "sl": None}
