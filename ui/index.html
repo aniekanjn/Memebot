@@ -175,6 +175,9 @@
   .checks .ok .val { color: var(--green); }
   .checks > div { display: contents; }
   .coin-foot { margin-top: 8px; font-size: 13px; color: var(--muted); }
+  .coin.mini { padding: 8px 16px; display: flex; align-items: baseline; gap: 10px; font-size: 14px; }
+  .coin.mini .sym { font-size: 15px; }
+  .coin.mini .when { margin-left: auto; color: var(--muted); font-size: 13px; white-space: nowrap; }
   .dropped-note { font-size: 14px; color: var(--muted); margin: 10px 2px 0; }
   .bars .bar { padding: 10px 16px; border-bottom: 1px solid var(--line); }
   .bars .bar:last-child { border-bottom: 0; }
@@ -521,8 +524,7 @@ function renderWatch(s) {
     const age = ago(w.graduated_at).replace(" ago", "") + " old";
     if (!w.checks || !w.checks.length) {
       const waiting = Date.now() / 1000 < w.ready_at;
-      return `<div class="coin"><div class="coin-top"><span class="sym">${dexLink(w.mint, name)}</span><span class="age num">${age}</span></div>
-        <div class="coin-foot"><span class="tag wait">${waiting ? "First check " + inSec(w.ready_at) : esc(w.status)}</span></div></div>`;
+      return `<div class="coin mini"><span class="sym">${dexLink(w.mint, name)}</span><span class="age num">${age}</span><span class="when num">${waiting ? "checks " + inSec(w.ready_at) : esc(w.status)}</span></div>`;
     }
     const passed = w.status.startsWith("Passed");
     const color = passed ? "up" : w.ready < 50 ? "down" : "";

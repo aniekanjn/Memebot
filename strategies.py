@@ -33,7 +33,7 @@ class StrategySpec:
 
 
 SURVIVOR = {
-    "min_age_min": 15, "max_age_min": 24 * 60,
+    "min_age_min": 5, "max_age_min": 20,     # first check after 5 minutes, dropped after 20
     "min_mcap_usd": 160_000, "min_liquidity_usd": 25_000,
     "min_volume_m5_usd": 3_000, "min_buys_m5": 10, "min_buy_sell_ratio_m5": 1.0,
     "min_change_m5_pct": 1.0, "max_price_change_h1_pct": 300,
@@ -44,7 +44,7 @@ STRATEGIES: list[StrategySpec] = [
     StrategySpec(
         id="survivor",
         name="Survivor momentum",
-        summary="Buys Pump.fun graduates once they are 15+ minutes old, above $160k market cap and rising. Sells at +20% or −15%. Replaces Fresh graduates, the daytime version and Big runners, which made no money.",
+        summary="Buys Pump.fun graduates 5–20 minutes old, above $160k market cap and rising. Sells at +20% or −15%. Replaces Fresh graduates, the daytime version and Big runners, which made no money.",
         evidence="The one signal that held up on fresh test data in a 1,401-coin study. Not yet proven after fees.",
         overrides=SURVIVOR,
     ),

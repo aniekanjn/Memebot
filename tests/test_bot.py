@@ -567,17 +567,19 @@ def test_survivor_rules():
     base = S()
     sv = BY_ID["survivor"].settings(base)
     noon = 1797336000  # 2026-12-15 12:00 UTC
-    assert strategy.evaluate_entry(_pair_full(), sv, age_sec=20 * 60, now=noon)[0]
-    ok, _, why = strategy.evaluate_entry(_pair_full(), sv, age_sec=5 * 60, now=noon)
+    assert strategy.evaluate_entry(_pair_full(), sv, age_sec=10 * 60, now=noon)[0]
+    ok, _, why = strategy.evaluate_entry(_pair_full(), sv, age_sec=3 * 60, now=noon)
     assert not ok and "too new" in why[0]
-    ok, _, why = strategy.evaluate_entry(_pair_full(mcap=90_000), sv, age_sec=20 * 60, now=noon)
+    ok, _, why = strategy.evaluate_entry(_pair_full(), sv, age_sec=25 * 60, now=noon)
+    assert not ok and "too old" in " ".join(why)                  # dropped after 20 minutes
+    ok, _, why = strategy.evaluate_entry(_pair_full(mcap=90_000), sv, age_sec=10 * 60, now=noon)
     assert not ok and any("market cap" in r for r in why)
-    ok, _, why = strategy.evaluate_entry(_pair_full(m5=-2), sv, age_sec=20 * 60, now=noon)
+    ok, _, why = strategy.evaluate_entry(_pair_full(m5=-2), sv, age_sec=10 * 60, now=noon)
     assert not ok and any("not rising" in r for r in why)
     # daytime variant: 12:00 UTC is outside 14-20, 15:00 UTC is inside
     day = BY_ID["survivor_day"].settings(base)
-    assert not strategy.evaluate_entry(_pair_full(), day, age_sec=20 * 60, now=noon)[0]
-    assert strategy.evaluate_entry(_pair_full(), day, age_sec=20 * 60, now=noon + 3 * 3600)[0]
+    assert not strategy.evaluate_entry(_pair_full(), day, age_sec=10 * 60, now=noon)[0]
+    assert strategy.evaluate_entry(_pair_full(), day, age_sec=10 * 60, now=noon + 3 * 3600)[0]
     # exits: sell everything at +20%, stop at -15%
     pos = make_pos()
     assert strategy.exit_actions(pos, 1.21, 50_000, 10, sv) == [(1.0, "take-profit 1.2x")]
@@ -613,10 +615,11 @@ def test_strategies_trade_separately(monkeypatch, tmp_path):
     s = S(db_path=str(tmp_path / "lab.db"))
     s.strategy_enabled = {"survivor_day": False}
     s.book_rules = False          # this test is about separate accounts
+    s.watch_window_sec = 4 * 60   # the test-only "graduate" strategy looks at coins 3-4 minutes old
     b = botmod.Bot(s)
     now = time.time()
-    b.watchlist["NEW"] = botmod.Watched(mint="NEW", graduated_at=now - 5 * 60)     # fresh: graduate only
-    b.watchlist["OLD"] = botmod.Watched(mint="OLD", graduated_at=now - 40 * 60)    # 40 min: survivor only
+    b.watchlist["NEW"] = botmod.Watched(mint="NEW", graduated_at=now - 3.5 * 60)   # fresh: graduate only
+    b.watchlist["OLD"] = botmod.Watched(mint="OLD", graduated_at=now - 10 * 60)    # 10 min: survivor only
     asyncio.run(b.scan_once())
     held = {sid: set(r.broker.positions) for sid, r in b.runners.items()}
     assert held["graduate"] == {"NEW"}
@@ -676,7 +679,7 @@ def test_watchlist_survives_restart(tmp_path):
     s = S(db_path=str(tmp_path / "w.db"))
     b = botmod.Bot(s)
     now = time.time()
-    b.watchlist["KEEP"] = botmod.Watched(mint="KEEP", graduated_at=now - 3600, symbol="KEEP", ready=80,
+    b.watchlist["KEEP"] = botmod.Watched(mint="KEEP", graduated_at=now - 600, symbol="KEEP", ready=80,
                                          checks=[{"name": "liquidity", "pct": 80}], next_check=now + 500)
     b.watchlist["EXPIRED"] = botmod.Watched(mint="EXPIRED", graduated_at=now - 30 * 3600)
     b.watchlist["BAD"] = botmod.Watched(mint="BAD", graduated_at=now - 60, rejected=True)
@@ -1540,7 +1543,7 @@ def test_graduates_need_a_book_pattern(monkeypatch, tmp_path):
     s.strategy_enabled = {"graduate": False, "survivor_day": False}
     b = botmod.Bot(s)
     b.gecko = FakeGecko()
-    b.watchlist["OLD"] = botmod.Watched(mint="OLD", graduated_at=time.time() - 40 * 60)
+    b.watchlist["OLD"] = botmod.Watched(mint="OLD", graduated_at=time.time() - 10 * 60)
     asyncio.run(b.scan_once())
     assert not b.runners["survivor"].broker.positions and asked == ["POOL_OLD"]
     assert "waiting for a pattern from the book" in b.watchlist["OLD"].status
