@@ -115,6 +115,13 @@ STRATEGIES: list[StrategySpec] = [
         },
     ),
     StrategySpec(
+        id="futures_book",
+        name="Meme futures, book patterns",
+        summary="Trades meme coin futures on Hyperliquid (DOGE, PEPE, WIF, BONK and others), long or short, when one of the book's patterns completes on the 15-minute chart. Before trading, it replays a month of history and only trades the side (long or short), swing size and take-profit / stop-loss that made money on the newest part of that month. Re-tested every 12 hours. 1x, no leverage.",
+        evidence="Thousands of replays showed every Pump.fun launch rule losing 6–17% a trade, partly because costs there are about 2.25% each way. Hyperliquid costs about 0.1% each way, and these liquid, long-running charts are what the book's methods were made for. Trades only after passing the same check as everything else: profit on newer data with 95% confidence.",
+        kind="perp_book",
+    ),
+    StrategySpec(
         id="launch_learned",
         name="Launch sniper, learned",
         summary="Uses the launch rule that made money on newer launches it was not chosen on. Sits idle until such a rule exists. Re-checked every 20 minutes.",

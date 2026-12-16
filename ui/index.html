@@ -471,6 +471,21 @@ function renderHome(s) {
   const maxPos = shown.reduce((a, x) => a + x.max_positions, 0);
   $("posCount").textContent = `${pos.length} of ${maxPos}`;
   $("positions").innerHTML = pos.length ? pos.map((p) => {
+    if (p.side === "long") {
+      const lo = p.stop, hi = p.next_tp;                          // stop-loss below, take-profit above
+      const dotPct = Math.min(100, Math.max(0, ((p.multiple - lo) / (hi - lo)) * 100));
+      const entryPct = ((1 - lo) / (hi - lo)) * 100;
+      const cls = p.pnl_sol >= 0 ? "up" : "down";
+      const move = (p.multiple - 1) * 100;
+      return `<div class="pos">
+        <div class="pos-top"><span class="sym">${esc(p.symbol)}</span>${sel ? "" : `<span class="stag">${esc(p.strategy_name)}</span>`}
+          <span class="mult num ${cls}">${move >= 0 ? "+" : "−"}${Math.abs(move).toFixed(1)}%</span></div>
+        <div class="pos-sub num"><span>Bought (futures) ${ago(p.opened_at)} with ${sol(p.cost_sol)} SOL</span><span class="${cls}">${signed(p.pnl_sol)} SOL</span></div>
+        <div class="track" aria-hidden="true"><span class="entry" style="left:${entryPct}%"></span><span class="dot" style="left:${dotPct}%"></span></div>
+        <div class="track-labels num"><span>Stop-loss at −${Math.round((1 - lo) * 1000) / 10}%</span><span>Take-profit at +${Math.round((hi - 1) * 1000) / 10}%</span></div>
+        <div class="pos-actions"><button class="btn" type="button" data-sell="${esc(p.mint)}" data-strategy="${esc(p.strategy)}" data-sym="${esc(p.symbol)}">Sell now</button></div>
+      </div>`;
+    }
     if (p.side === "short") {
       const lo = p.next_tp, hi = p.stop;                         // take-profit below, stop-loss above
       const dotPct = Math.min(100, Math.max(0, ((p.multiple - lo) / (hi - lo)) * 100));
@@ -615,6 +630,20 @@ function ruleTxt(b) {
   const ex = exits.join(", ");
   return parts.join(", ") + ". " + ex.charAt(0).toUpperCase() + ex.slice(1) + ".";
 }
+function futuresHtml(s) {
+  const F = s.futures_book || {}, R = F.report || {};
+  if (!F.status) return "";
+  const p2 = (v) => v == null ? "–" : (v >= 0 ? "+" : "−") + Math.abs(v * 100).toFixed(2) + "%";
+  let out = `<div class="row"><span class="t">Meme futures, book patterns</span><span class="s">${esc(F.status)}${R.coins ? `. Last test: ${R.coins} coins, ${Math.round(R.days)} days of 15-minute candles, ${R.tested} settings, ${ago(R.checked_at)}.` : ""}</span></div>`;
+  for (const side of ["long", "short"]) {
+    const v = (R.sides || {})[side];
+    if (!v || !v.best) continue;
+    const b = v.best;
+    out += `<div class="row"><span class="t" style="font-weight:500">${side === "long" ? "Longs" : "Shorts"}: ${b.swing}% swing, +${b.tp}% / −${b.sl}%, up to ${b.hold / 4} h</span><span class="r num ${v.validated ? "up" : "down"}">${p2(b.test.avg)} a trade</span><span class="s num">Older part of the month: ${p2(b.train.avg)} a trade (${b.train.n}). Newer part: ${p2(b.test.avg)} a trade (${b.test.n}, ${b.test.win == null ? "–" : pct(b.test.win)} won). ${v.validated ? "Proven: trading it." : `Not proven (${v.top_held} of ${v.top_checked} best settings held up): not trading it.`}</span></div>`;
+  }
+  return out;
+}
+
 function renderInsights(s) {
   const I = s.insights || {}, L = s.launch || {};
   const live = L.shadow_live ? ` ${L.shadow_live} being recorded right now.` : "";
@@ -646,7 +675,7 @@ function renderInsights(s) {
     I.book_tuning.map((b) => `<div class="row"><span class="t" style="font-weight:500">${esc(b.strategy)}</span><span class="r num ${b.result && b.result.n && b.result.avg >= 0 ? "up" : b.result && b.result.n ? "down" : ""}">${b.result && b.result.n ? pctTxt(b.result.avg) : "–"}</span><span class="s num">${b.candle} s candles, ${b.swing}% swing: ${b.validated ? "proven best" : "default, nothing better proven yet"}${b.result && b.result.n ? `. ${pct(b.result.win)} won over ${b.result.n} launches` : ""}</span></div>`).join("") : "";
   const xt = (I.exit_tuning || []).length ? `<div class="row"><span class="t">Take-profit and stop-loss</span><span class="s">${state.exits_override && (state.exits_override.tp || state.exits_override.sl) ? `Your Settings set the same exits for every strategy (${state.exits_override.tp ? "+" + state.exits_override.tp + "%" : "own take-profit"} / ${state.exits_override.sl ? "−" + state.exits_override.sl + "%" : "own stop-loss"}), so these results are shown for comparison only.` : "Each strategy replays its own buys with 13 take-profit and stop-loss pairs. It switches only when a pair is proven better on newer launches."}</span></div>` +
     I.exit_tuning.map((b) => `<div class="row"><span class="t" style="font-weight:500">${esc(b.strategy)}</span><span class="r num ${b.result && b.result.n && b.result.avg >= 0 ? "up" : b.result && b.result.n ? "down" : ""}">${b.result && b.result.n ? pctTxt(b.result.avg) : "–"}</span><span class="s num">Sell at +${Math.round((b.tp - 1) * 100)}%, stop at −${Math.round((1 - b.sl) * 100)}%: ${b.validated ? (state.exits_override && (state.exits_override.tp || state.exits_override.sl) ? "proven best (not in use: your Settings override it)" : "proven best, in use") : "strategy's own setting, nothing better proven yet"}${b.result && b.result.n ? `. ${pct(b.result.win)} won over ${b.result.n} launches` : ""}</span></div>`).join("") : "";
-  $("insights").innerHTML = rows.join("") + xt + tune + table("Research signals", I.by_signal || [], "Result per trade, costs included. Unless a row says otherwise: sell at +30% or −30%, out after 5 min.") + table("By creator's buy", I.by_dev || [], "Result per trade with the current exits (+30%, −30%, 5 min)");
+  $("insights").innerHTML = futuresHtml(s) + rows.join("") + xt + tune + table("Research signals", I.by_signal || [], "Result per trade, costs included. Unless a row says otherwise: sell at +30% or −30%, out after 5 min.") + table("By creator's buy", I.by_dev || [], "Result per trade with the current exits (+30%, −30%, 5 min)");
 }
 
 function renderHistory(s) {

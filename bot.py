@@ -33,6 +33,7 @@ import goal
 import insights
 import patterns
 from launch import LaunchDesk, read_curves
+from perpbook import PerpBookRunner
 from shorts import ShortRunner
 from strategies import BY_ID, STRATEGIES, StrategySpec
 from updater import Updater
@@ -168,6 +169,8 @@ class Bot:
     def _make_runner(spec: StrategySpec, s: Settings):
         if spec.kind == "perp_short":
             return ShortRunner(spec, s)
+        if spec.kind == "perp_book":
+            return PerpBookRunner(spec, s)
         r = Runner(spec, s)
         r.needs_rule = spec.id == "launch_learned"
         return r
@@ -179,7 +182,7 @@ class Bot:
         return [r for r in self.runners.values() if r.spec.kind == "launch"]
 
     def short_runners(self) -> list:
-        return [r for r in self.runners.values() if r.spec.kind == "perp_short"]
+        return [r for r in self.runners.values() if r.spec.kind in ("perp_short", "perp_book")]
 
     # The original single-account API, kept for tools and tests: the "Fresh graduates" account.
     @property
@@ -513,7 +516,7 @@ class Bot:
             return False, "That trade is already closed."
         runner = None
         for r in self.runners.values():
-            if r.spec.kind != "perp_short" and mint in r.broker.positions and (strategy_id in (None, "", r.spec.id)):
+            if r.spec.kind not in ("perp_short", "perp_book") and mint in r.broker.positions and (strategy_id in (None, "", r.spec.id)):
                 runner = r
                 break
         if not runner:
@@ -602,24 +605,31 @@ class Bot:
                     await self._safe("shorts", r.cycle(self))
             await asyncio.sleep(60)
 
-    async def open_short(self, r, coin: str, px: float, book: dict | None = None):
-        s = r.broker.open(coin, px, time.time())
+    async def open_short(self, r, coin: str, px: float, book: dict | None = None, side: str = "short",
+                         exits: tuple | None = None):
+        s = r.broker.open(coin, px, time.time(), side=side)
+        if exits:
+            s.tp_pct, s.sl_pct, s.max_hold_s = exits
+        s.pattern = (book or {}).get("pattern") or ""
         r.traded.add(s.mint)
-        self.store.log_trade(s.mint, s.symbol, "short", s.notional_usd / s.entry_px, s.entry_px, s.collateral_sol,
-                             0.0, f"24h down, funding paid to shorts; notional ${s.notional_usd:,.0f}"
+        why = (f"book pattern; tested exits +{exits[0]:g}% / -{exits[1]:g}%, {exits[2] / 3600:g} h" if exits
+               else "24h down, funding paid to shorts")
+        self.store.log_trade(s.mint, s.symbol, "short" if side == "short" else "buy", s.notional_usd / s.entry_px,
+                             s.entry_px, s.collateral_sol, 0.0, f"{why}; notional ${s.notional_usd:,.0f}"
                              + (f"; book: {book['pattern']} ({book['why']})" if book else ""),
                              strategy=r.spec.id)
         self.save_state()
-        log.info("Paper short %s at %s ($%.0f)", coin, px, s.notional_usd)
-        await self.notify.send(f"PAPER SHORT {coin} ({r.spec.name})\n{s.collateral_sol:.3f} SOL at ${px:g}")
+        log.info("Paper %s %s at %s ($%.0f)", side, coin, px, s.notional_usd)
+        await self.notify.send(f"PAPER {side.upper()} {coin} ({r.spec.name})\n{s.collateral_sol:.3f} SOL at ${px:g}")
 
     async def close_short(self, r, s, px: float, reason: str):
         returned, pnl = r.broker.close(s, px)
-        self.store.log_trade(s.mint, s.symbol, "cover", s.notional_usd / s.entry_px, px, returned, pnl, reason,
+        word = "cover" if s.side == "short" else "sell"
+        self.store.log_trade(s.mint, s.symbol, word, s.notional_usd / s.entry_px, px, returned, pnl, reason,
                              strategy=r.spec.id)
         self.save_state()
-        log.info("Paper cover %s: %s, P&L %+.3f SOL", s.coin, reason, pnl)
-        await self.notify.send(f"PAPER COVER {s.coin} ({r.spec.name})\n{reason}\nP&L {pnl:+.3f} SOL")
+        log.info("Paper %s %s: %s, P&L %+.3f SOL", word, s.coin, reason, pnl)
+        await self.notify.send(f"PAPER {word.upper()} {s.coin} ({r.spec.name})\n{reason}\nP&L {pnl:+.3f} SOL")
 
     # ---------- 4. status ----------
     def equity(self, r: Runner | None = None) -> float:
@@ -654,22 +664,32 @@ class Bot:
         now = time.time()
         strategies_out, positions = [], []
         short_watch, short_status = [], ""
+        futures_book = {}
         for r in self.runners.values():
             rs = r.settings()
             b = r.broker
-            if r.spec.kind == "perp_short":
+            if r.spec.kind in ("perp_short", "perp_book"):
                 for sh in b.positions.values():
                     px = b.prices.get(sh.coin, sh.last_px or sh.entry_px)
                     sol_usd = b.sol_usd or sh.sol_usd_entry
                     positions.append({
-                        "strategy": r.spec.id, "strategy_name": r.spec.name, "side": "short",
+                        "strategy": r.spec.id, "strategy_name": r.spec.name, "side": sh.side,
                         "mint": sh.mint, "symbol": sh.symbol, "opened_at": sh.opened_at,
                         "multiple": px / sh.entry_px if sh.entry_px else 1,
                         "cost_sol": sh.collateral_sol, "pnl_sol": sh.pnl_usd(px) / sol_usd,
                         "funding_sol": sh.funding_usd / sol_usd,
-                        "stop": 1 + r.rules.stop_loss_pct / 100, "next_tp": 1 - r.rules.take_profit_pct / 100,
+                        "stop": (1 + (sh.sl_pct if sh.sl_pct is not None else r.rules.stop_loss_pct) / 100
+                                 if sh.side == "short" else
+                                 1 - (sh.sl_pct if sh.sl_pct is not None else r.rules.stop_loss_pct) / 100),
+                        "next_tp": (1 - (sh.tp_pct if sh.tp_pct is not None else r.rules.take_profit_pct) / 100
+                                    if sh.side == "short" else
+                                    1 + (sh.tp_pct if sh.tp_pct is not None else r.rules.take_profit_pct) / 100),
                     })
-                short_watch, short_status = r.watch, r.status
+                if r.spec.kind == "perp_short":
+                    short_watch, short_status = r.watch, r.status
+                else:
+                    futures_book = {"status": r.status, "report": r.report, "watch": r.watch,
+                                    "tested_at": r.tested_at, "testing": r.testing}
                 max_pos = r.rules.max_open
             else:
                 max_pos = rs.max_open_positions
@@ -719,6 +739,7 @@ class Bot:
             "launch": self.launch_desk.info(),
             "insights": self.insights,
             "goal": self.goal,
+            "futures_book": futures_book,
             "exits_override": {"tp": self.s.all_take_profit_pct or None, "sl": self.s.all_stop_loss_pct or None},
             "short_watch": short_watch,
             "short_status": short_status,

@@ -41,9 +41,9 @@ def _with_test_strategies(monkeypatch):
     monkeypatch.setattr(_bot, "BY_ID", {sp.id: sp for sp in specs})
 
 
-def test_app_has_seven_strategies():
+def test_app_has_eight_strategies():
     assert REAL_IDS == ["survivor", "short_memes", "launch_scalp", "launch_survivor", "launch_momentum",
-                        "launch_best", "launch_learned"]
+                        "launch_best", "futures_book", "launch_learned"]
 
 
 def S(**kw):
@@ -668,7 +668,7 @@ def test_strategy_toggles_via_settings(tmp_path):
     ok, _ = app.apply_settings({"STRATEGY_GRADUATE": "0"})
     assert ok and not b.runners["graduate"].enabled
     assert "STRATEGY_GRADUATE=0" in (tmp_path / ".env").read_text()
-    ok, msg = app.apply_settings({k: "0" for k in ("STRATEGY_GRADUATE", "STRATEGY_SURVIVOR", "STRATEGY_SURVIVOR_DAY", "STRATEGY_RUNNER", "STRATEGY_SHORT_MEMES", "STRATEGY_LAUNCH", "STRATEGY_LAUNCH_SURVIVOR", "STRATEGY_LAUNCH_LEARNED", "STRATEGY_LAUNCH_RUNNER", "STRATEGY_LAUNCH_MOMENTUM", "STRATEGY_LAUNCH_SCALP", "STRATEGY_LAUNCH_BEST")})
+    ok, msg = app.apply_settings({k: "0" for k in ("STRATEGY_GRADUATE", "STRATEGY_SURVIVOR", "STRATEGY_SURVIVOR_DAY", "STRATEGY_RUNNER", "STRATEGY_SHORT_MEMES", "STRATEGY_LAUNCH", "STRATEGY_LAUNCH_SURVIVOR", "STRATEGY_LAUNCH_LEARNED", "STRATEGY_LAUNCH_RUNNER", "STRATEGY_LAUNCH_MOMENTUM", "STRATEGY_LAUNCH_SCALP", "STRATEGY_LAUNCH_BEST", "STRATEGY_FUTURES_BOOK")})
     assert not ok and "at least one" in msg
     fields = app.settings_payload()
     assert fields[0]["type"] == "bool" and fields[0]["value"] is False
@@ -1671,7 +1671,7 @@ def test_money_settings_apply_to_every_strategy(tmp_path):
     assert ok
     for sid in REAL_IDS:
         r = b.runners[sid]
-        if sid == "short_memes":
+        if sid in ("short_memes", "futures_book"):
             r.settings()
             assert (r.rules.position_size_pct, r.rules.max_open, r.rules.daily_loss_limit_pct) == (7, 3, 12)
         else:
@@ -1741,6 +1741,8 @@ def test_same_exits_for_every_strategy(tmp_path):
     b.runners["launch_momentum"].exit_tune = {"take_profits": [(1.2, 1.0)], "stop_loss_pct": 10}   # tuner loses
     for sid in REAL_IDS:
         r = b.runners[sid]
+        if sid == "futures_book":
+            continue                         # uses the exits its month-long test proved, not the shared ones
         if sid == "short_memes":
             r.settings()
             assert (r.rules.take_profit_pct, r.rules.stop_loss_pct) == (75.0, 15.0)
@@ -1917,3 +1919,77 @@ def test_goal_pauses_only_hopeless_strategies(tmp_path):
     ok, _ = app.apply_settings({"STRATEGY_LAUNCH_SCALP": "1"})
     assert ok and b2.runners["launch_scalp"].enabled and "launch_scalp" not in b2.auto_paused
     assert goal.should_pause("launch_scalp", {"minutes": 60, "day": -9, "best_4h": 0}, 30) is None   # too early
+
+
+
+def _hl_chart(seed, drift, n=600):
+    import random
+    from math import exp
+    from patterns import Candle
+    rng, p, out = random.Random(seed), 1.0, []
+    for _ in range(n):
+        o, path = p, [p]
+        for _k in range(15):
+            p *= exp(rng.gauss(drift, 0.0025))
+            path.append(p)
+        out.append(Candle(o, max(path), min(path), p))
+    return out
+
+
+def test_futures_backtest_finds_real_edges_only():
+    import perpbook
+    noise = perpbook.backtest({f"C{k}": _hl_chart(10 + k, 0.0) for k in range(4)})
+    assert not any(v["validated"] for v in noise["sides"].values())
+    up = perpbook.backtest({f"C{k}": _hl_chart(80 + k, 0.00012, 2976) for k in range(6)})
+    assert up["sides"]["long"]["validated"] and not up["sides"]["short"]["validated"]
+
+
+def test_futures_long_position_and_exits():
+    from shorts import ShortBook, ShortRules, exit_reason
+    b = ShortBook(5.0, ShortRules())
+    b.sol_usd = 100.0
+    s = b.open("WIF", 2.0, 0.0, side="long")
+    s.tp_pct, s.sl_pct, s.max_hold_s = 4.0, 1.5, 3600
+    assert s.entry_px > 2.0 and s.symbol == "WIF long"
+    assert exit_reason(s, 2.03, 10, b.rules) is None
+    assert "take-profit: price up" in exit_reason(s, 2.1, 10, b.rules)
+    assert "stop-loss: price down" in exit_reason(s, 1.96, 10, b.rules)
+    assert "time limit after 1 h" in exit_reason(s, 2.0, 3601, b.rules)
+    returned, pnl = b.close(s, 2.1)
+    assert pnl > 0 and abs(b.balance_sol - (5.0 - 0.25 + returned)) < 1e-9     # 5% of 5 SOL used
+
+
+def test_futures_strategy_trades_only_proven_sides(monkeypatch, tmp_path):
+    import bot as botmod
+    import perpbook
+
+    class FakeHL:
+        async def markets(self):
+            return {"SOL": {"markPx": "100"}, "WIF": {"markPx": "1.0", "dayNtlVlm": "5e7", "funding": "0"},
+                    "DOGE": {"markPx": "0.3", "dayNtlVlm": "5e7", "funding": "0"}}
+
+    chart = {"cs": [c for c in _hl_chart(3, 0.0, 60)]}
+
+    async def fake_candles(coin, interval="15m", hours=48):
+        return chart["cs"]
+
+    monkeypatch.setattr(perpbook, "hl_candles", fake_candles)
+    b = botmod.Bot(S(db_path=str(tmp_path / "fb.db")))
+    r = b.runners["futures_book"]
+    r.data = FakeHL()
+    r.tested_at = time.time()
+    r.report = {"sides": {"long": {"validated": False, "best": None}, "short": {"validated": False, "best": None}}}
+    asyncio.run(r.cycle(b))
+    assert not r.broker.positions and "not trading" in r.status
+    r.report["sides"]["long"] = {"validated": True, "best": {"swing": 5.0, "tp": 4.0, "sl": 1.5, "hold": 16}}
+    seq = [100, 90, 105, 95, 110, 100, 112, 104, 115]          # three rising valleys on the last candle
+    chart["cs"] = _hl_chart(4, 0.0, 40)[:-len(seq) + 1] + _cs(seq)
+    asyncio.run(r.cycle(b))
+    pos = r.broker.positions
+    assert set(pos) == {"WIF", "DOGE"} and pos["WIF"].side == "long" and pos["WIF"].tp_pct == 4.0
+    assert pos["WIF"].max_hold_s == 16 * 15 * 60
+    row = b.store.db.execute("SELECT side, reason FROM trades").fetchone()
+    assert row[0] == "buy" and "book: three rising valleys" in row[1]
+    snap = b.snapshot()
+    assert snap["futures_book"]["status"].startswith("Trading long")
+    assert any(p["side"] == "long" and p["next_tp"] == 1.04 for p in snap["positions"])

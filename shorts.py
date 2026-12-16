@@ -63,6 +63,11 @@ class Short:
     fees_usd: float = 0.0
     last_funding_ts: float = 0.0
     last_px: float = 0.0
+    side: str = "short"                 # "short" or "long"
+    tp_pct: float | None = None         # this position's own exits (tested ones), if set
+    sl_pct: float | None = None
+    max_hold_s: float | None = None
+    pattern: str = ""
 
     @property
     def mint(self) -> str:      # the app identifies trades by "mint"
@@ -70,11 +75,11 @@ class Short:
 
     @property
     def symbol(self) -> str:
-        return f"{self.coin} short"
+        return f"{self.coin} {self.side}"
 
     def pnl_usd(self, px: float) -> float:
-        price_pnl = self.notional_usd * (self.entry_px - px) / self.entry_px
-        return price_pnl + self.funding_usd - self.fees_usd
+        move = (self.entry_px - px) / self.entry_px if self.side == "short" else (px - self.entry_px) / self.entry_px
+        return self.notional_usd * move + self.funding_usd - self.fees_usd
 
 
 class ShortBook:
@@ -114,26 +119,30 @@ class ShortBook:
             return False, "waiting for the SOL price"
         return True, ""
 
-    def open(self, coin: str, px: float, now: float) -> Short:
+    def open(self, coin: str, px: float, now: float, side: str = "short") -> Short:
         size_sol = round(self.balance_sol * self.rules.position_size_pct / 100, 6)
         notional = size_sol * self.sol_usd
-        fill = px * (1 - self.rules.slippage_pct / 100)          # selling: slightly worse price
+        slip = self.rules.slippage_pct / 100
+        fill = px * (1 - slip) if side == "short" else px * (1 + slip)    # always a slightly worse price
         fee = notional * self.rules.taker_fee_pct / 100
         self.balance_sol -= size_sol
         s = Short(coin=coin, entry_px=fill, notional_usd=notional, collateral_sol=size_sol,
-                  sol_usd_entry=self.sol_usd, opened_at=now, fees_usd=fee, last_funding_ts=now, last_px=px)
+                  sol_usd_entry=self.sol_usd, opened_at=now, fees_usd=fee, last_funding_ts=now, last_px=px,
+                  side=side)
         self.positions[coin] = s
         return s
 
     def accrue_funding(self, s: Short, hourly_rate: float, now: float):
         hours = max(0.0, (now - s.last_funding_ts) / 3600)
-        # positive funding: longs pay shorts, so a short receives it
-        s.funding_usd += s.notional_usd * hourly_rate * hours
+        # positive funding: longs pay shorts, so a short receives it and a long pays it
+        sign = 1 if s.side == "short" else -1
+        s.funding_usd += sign * s.notional_usd * hourly_rate * hours
         s.last_funding_ts = now
 
     def close(self, s: Short, px: float) -> tuple[float, float]:
         """Cover a short. Returns (SOL returned to balance, realized P&L in SOL)."""
-        fill = px * (1 + self.rules.slippage_pct / 100)          # buying back: slightly worse price
+        slip = self.rules.slippage_pct / 100
+        fill = px * (1 + slip) if s.side == "short" else px * (1 - slip)  # closing: slightly worse price
         s.fees_usd += s.notional_usd * (fill / s.entry_px) * self.rules.taker_fee_pct / 100
         pnl_usd = s.pnl_usd(fill)
         sol_usd = self.sol_usd or s.sol_usd_entry
@@ -148,12 +157,16 @@ class ShortBook:
 
 def exit_reason(s: Short, px: float, now: float, r: ShortRules) -> str | None:
     move = (px - s.entry_px) / s.entry_px * 100
-    if move >= r.stop_loss_pct:
-        return f"stop-loss: price up {move:.1f}%"
-    if move <= -r.take_profit_pct:
-        return f"take-profit: price down {-move:.1f}%"
-    if now - s.opened_at >= r.max_hold_h * 3600:
-        return f"time limit after {r.max_hold_h:g} h ({-move:+.1f}% for the short)"
+    gain = -move if s.side == "short" else move          # how much the position is up
+    sl = s.sl_pct if s.sl_pct is not None else r.stop_loss_pct
+    tp = s.tp_pct if s.tp_pct is not None else r.take_profit_pct
+    hold = s.max_hold_s if s.max_hold_s is not None else r.max_hold_h * 3600
+    if gain <= -sl:
+        return f"stop-loss: price {'up' if s.side == 'short' else 'down'} {abs(move):.1f}%"
+    if gain >= tp:
+        return f"take-profit: price {'down' if s.side == 'short' else 'up'} {abs(move):.1f}%"
+    if now - s.opened_at >= hold:
+        return f"time limit after {hold / 3600:g} h ({gain:+.1f}% for the {s.side})"
     return None
 
 
