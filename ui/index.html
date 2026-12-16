@@ -420,7 +420,7 @@ function combinedHistory(list) {
 }
 const pnlPct = (x) => (x.start_sol ? (x.equity_sol - x.start_sol) / x.start_sol : 0);
 const RETIRED = { graduate: "Fresh graduates (retired)", survivor_day: "Survivor momentum, daytime (retired)",
-  runner: "Big runners (retired)", launch: "Launch sniper (retired)", launch_runner: "Let winners run (merged)" };
+  runner: "Big runners (retired)", launch: "Launch sniper (retired)", launch_runner: "Let winners run (merged)" };  // launch_best is now "Research checklist"
 const nameOf = (id) => ((state && state.strategies.find((x) => x.id === id)) || {}).name || RETIRED[id] || id;
 
 function renderHome(s) {

@@ -27,7 +27,7 @@ from collections import deque
 
 from insights import DUMP_MIN_SOL, VIRTUAL_SOL_START, simulate
 import patterns
-from net import post_json
+from net import get_json, post_json
 
 log = logging.getLogger("launch")
 
@@ -40,6 +40,41 @@ PENDING_TIMEOUT_SEC = 10              # give up on a buy if no price can be read
 SHADOW_MIN_DEV_SOL = 0.3
 SHADOW_MAX = 150                      # launches shadow-tested at the same time
 SHADOW_SECONDS = 600                  # 10 minutes, so long holds and trailing stops can be tested
+
+
+async def read_trade_stats(curve: str) -> dict | None:
+    """Trades on a bonding curve so far (one Solana transaction each), from its signature list.
+    Also counts buys that landed in the creation slot: 3+ there means a bundled launch."""
+    body = {"jsonrpc": "2.0", "id": 1, "method": "getSignaturesForAddress", "params": [curve, {"limit": 1000}]}
+    status, data = await post_json(RPC_URL, body, timeout=10)
+    sigs = (data or {}).get("result") if isinstance(data, dict) else None
+    if status != 200 or not isinstance(sigs, list) or not sigs:
+        return None
+    ok = [s for s in sigs if not s.get("err")]
+    if not ok:
+        return None
+    first_slot = min(s["slot"] for s in ok)
+    complete = len(sigs) < 1000                      # we can see back to the creation
+    return {"trades": max(len(ok) - 1, 1),         # minus the create transaction
+            "bundle": max(sum(1 for s in ok if s["slot"] == first_slot) - 1, 0) if complete else None}
+
+
+IPFS_GATEWAYS = ("https://ipfs.io/ipfs/", "https://cloudflare-ipfs.com/ipfs/")
+
+
+async def read_socials(uri: str) -> dict | None:
+    """Telegram / X / website links from the coin's metadata file (set by its creator)."""
+    if not uri:
+        return None
+    urls = [uri]
+    if "/ipfs/" in uri:
+        cid = uri.split("/ipfs/", 1)[1]
+        urls += [g + cid for g in IPFS_GATEWAYS]
+    for u in urls:
+        status, meta = await get_json(u, timeout=4)
+        if status == 200 and isinstance(meta, dict):
+            return {k: bool(str(meta.get(k) or "").strip()) for k in ("telegram", "twitter", "website")}
+    return None
 
 
 def decode_curve(data: bytes) -> dict | None:
@@ -87,6 +122,7 @@ class LaunchDesk:
         self.curve_of: dict[str, str] = {}               # mint -> bonding curve account
         self.shadow: dict[str, dict] = {}                # mint -> recorded price path
         self.prices: dict[str, list] = {}               # mint -> [(time, price)] for the book's candles
+        self.checks: dict[str, dict] = {}               # mint -> research checklist results (cached)
         self.seen = 0
         self.passed = 0
         self.skipped = 0
@@ -111,7 +147,7 @@ class LaunchDesk:
         if dev_sol >= SHADOW_MIN_DEV_SOL and len(self.shadow) < SHADOW_MAX and mint not in self.shadow:
             self.shadow[mint] = {"t0": now, "curve": curve, "dev_sol": dev_sol, "symbol": symbol,
                                  "launch_px": _launch_price(ev), "path": [], "first": None,
-                                 "creator": creator, "creator_n": creator_n}
+                                 "creator": creator, "creator_n": creator_n, "uri": ev.get("uri") or ""}
             self.curve_of[mint] = curve
         qualified = False
         for r in runners:
@@ -282,6 +318,8 @@ class LaunchDesk:
             if ev.get("_momentum"):
                 entry["result"] = (f"Bought at {now - ev['_launched']:.0f}s old with {real:.1f} SOL in the curve, "
                                    f"{ev['_flow']:+.2f} SOL of buying in the last 10 s")
+                if ev.get("_check"):
+                    entry["result"] += f". Checklist passed: {ev['_check']['why']}"
             elif ev.get("_confirmed"):
                 entry["result"] = (f"Bought {now - ev['_decided']:.0f}s after launch while rising "
                                    f"({ev['_rise_flow']:+.2f} SOL of buying), {above:+.0f}% above launch price")
@@ -355,6 +393,11 @@ class LaunchDesk:
                     continue
                 if rs.book_rules and not self.book_check(mint, rs, now)["ok"]:
                     continue
+                check = None
+                if rs.launch_checklist:
+                    check = await self.checklist(mint, sh, rs, real)
+                    if not check["ok"]:
+                        continue
                 can, why = r.broker.can_open()
                 if not can:
                     break
@@ -363,7 +406,8 @@ class LaunchDesk:
                 self.pending[(r.spec.id, mint)] = {
                     "mint": mint, "symbol": sh["symbol"], "solAmount": sh["dev_sol"], "_decided": now, "_ready": now,
                     "_entry": entry, "_v0": None, "_peak": 0.0, "_hist": [], "_momentum": True,
-                    "_launched": sh["t0"], "_flow": flow, "vSolInBondingCurve": 0, "vTokensInBondingCurve": 0}
+                    "_launched": sh["t0"], "_flow": flow, "vSolInBondingCurve": 0, "vTokensInBondingCurve": 0,
+                    "_check": check}
                 self.recent.appendleft(entry)
 
         # forget curves nobody needs any more
@@ -374,6 +418,38 @@ class LaunchDesk:
         for mint in list(self.prices):
             if mint not in live:
                 self.prices.pop(mint, None)
+        for mint in list(self.checks):
+            if mint not in live:
+                self.checks.pop(mint, None)
+
+    async def checklist(self, mint: str, sh: dict, rs, real: float) -> dict:
+        """The research checklist. Every item must pass:
+        - social links: coins with Telegram graduate ~9x more often, with Telegram+X+website ~17x
+        - a few large buys, not many small ones: fast SOL accumulation in few trades is the strongest
+          predictor of graduation; bot-dominated coins graduate less
+        - no bundled launch: 3+ buys in the creation slot means one actor holds a big hidden share
+        (first-launch creator, creator buy size, curve stage, buying pressure and the book's pattern
+        are checked before this)"""
+        c = self.checks.setdefault(mint, {})
+        if "socials" not in c:
+            c["socials"] = await read_socials(sh.get("uri", ""))
+        soc = c["socials"]
+        n_soc = sum(soc.values()) if soc else 0
+        if n_soc < rs.launch_min_socials:
+            return {"ok": False, "why": "no Telegram, X or website link"}
+        if time.time() - c.get("stats_t", 0) > 10:
+            c["stats"], c["stats_t"] = await read_trade_stats(sh["curve"]), time.time()
+        st = c["stats"]
+        if not st:
+            return {"ok": False, "why": "could not count trades"}
+        per_trade = real / st["trades"] if st["trades"] else 0.0
+        if per_trade < rs.launch_min_sol_per_trade:
+            return {"ok": False, "why": f"{st['trades']} small trades ({per_trade:.2f} SOL each): looks like bots"}
+        if st["bundle"] is None or st["bundle"] > rs.launch_max_bundle:
+            return {"ok": False, "why": "bundled launch" if st["bundle"] is not None else "too many trades to check for bundles"}
+        names = [n for n, k in (("Telegram", "telegram"), ("X", "twitter"), ("website", "website")) if soc.get(k)]
+        return {"ok": True, "why": (f"{', '.join(names)}; {st['trades']} trades averaging {per_trade:.2f} SOL; "
+                                    f"{st['bundle']} buys in the creation slot")}
 
     def book_check(self, mint: str, rs, now: float) -> dict:
         """Is one of the book's buy patterns on this coin's chart (candles from our own price reads)?"""

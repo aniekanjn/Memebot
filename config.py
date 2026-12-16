@@ -101,6 +101,11 @@ class Settings:
     launch_confirm_window_sec: float | None = None   # wait up to this long for the price to start rising
     launch_confirm_flow_sol: float = 0.5             # net SOL bought over the last launch_confirm_secs
     launch_confirm_secs: float = 6
+    # research checklist (Launch checklist strategy)
+    launch_checklist: bool = False
+    launch_min_socials: int = 1             # Telegram / X / website links in the coin's metadata
+    launch_min_sol_per_trade: float = 0.3   # SOL raised per trade: a few large buys, not many small bot trades
+    launch_max_bundle: int = 2              # buys in the creation slot besides the creator's (3+ = bundled launch)
     # rules from "Candlesticks, Fibonacci, and Chart Pattern Trading Tools": no trade without one of its patterns
     # your exits for EVERY strategy (0 = let each strategy use its own)
     all_take_profit_pct: float = 75.0

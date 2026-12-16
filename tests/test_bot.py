@@ -1615,6 +1615,15 @@ def test_best_of_research_skips_serial_and_big_creators(monkeypatch, tmp_path):
         return {k: dict(curves[k]) for k in keys if k in curves}
 
     monkeypatch.setattr(launchmod, "read_curves", fake_read)
+
+    async def socials(uri):
+        return {"telegram": True, "twitter": False, "website": False}
+
+    async def stats(curve):
+        return {"trades": 30, "bundle": 0}
+
+    monkeypatch.setattr(launchmod, "read_socials", socials)
+    monkeypatch.setattr(launchmod, "read_trade_stats", stats)
     b = botmod.Bot(S(db_path=str(tmp_path / "best.db")))
     b.sol_usd = 100.0
     b.s.book_rules = False          # this test is about the strategy's own filters
@@ -1622,7 +1631,7 @@ def test_best_of_research_skips_serial_and_big_creators(monkeypatch, tmp_path):
                                                             "launch_momentum", "launch_scalp", "launch_best")}
     r, d = b.runners["launch_best"], b.launch_desk
     s = r.settings()
-    assert s.take_profits == [(1.15, 1.0)] and s.stop_loss_pct == 15 and s.time_stop_min == 6
+    assert s.take_profits == [(1.15, 1.0)] and s.stop_loss_pct == 15 and s.time_stop_min == 10 and s.launch_checklist
 
     def launch(mint, dev, creator):
         ev = _launch_ev(mint, dev=dev)
@@ -1742,3 +1751,76 @@ def test_same_exits_for_every_strategy(tmp_path):
     bad, msg = app.apply_settings({"ALL_STOP_LOSS_PCT": "120"})
     assert not bad and "Stop-loss" in msg
     assert b.snapshot()["exits_override"] == {"tp": None, "sl": None}
+
+
+
+def test_research_checklist_items(monkeypatch, tmp_path):
+    import bot as botmod
+    import launch as launchmod
+    curves, soc, st = {}, {}, {}
+
+    async def fake_read(keys):
+        return {k: dict(curves[k]) for k in keys if k in curves}
+
+    async def socials(uri):
+        return soc.get(uri)
+
+    async def stats(curve):
+        return st.get(curve)
+
+    monkeypatch.setattr(launchmod, "read_curves", fake_read)
+    monkeypatch.setattr(launchmod, "read_socials", socials)
+    monkeypatch.setattr(launchmod, "read_trade_stats", stats)
+    b = botmod.Bot(S(db_path=str(tmp_path / "chk.db")))
+    b.sol_usd = 100.0
+    b.s.book_rules = False
+    b.s.strategy_enabled = {k: k == "launch_best" for k in ("launch", "launch_survivor", "launch_learned",
+                                                            "launch_momentum", "launch_scalp", "launch_best")}
+    r, d = b.runners["launch_best"], b.launch_desk
+    cases = {
+        "NOSOC": ({"telegram": False, "twitter": False, "website": False}, {"trades": 20, "bundle": 0}),
+        "BOTS": ({"telegram": True, "twitter": True, "website": False}, {"trades": 400, "bundle": 0}),
+        "BUND": ({"telegram": True, "twitter": False, "website": False}, {"trades": 20, "bundle": 4}),
+        "GOOD": ({"telegram": True, "twitter": True, "website": True}, {"trades": 25, "bundle": 1}),
+    }
+    for i, (m, (s_, t_)) in enumerate(cases.items()):
+        ev = _launch_ev(m, dev=1.0)
+        ev["traderPublicKey"] = f"creator{i}"
+        ev["uri"] = "ipfs://" + m
+        b.on_new_token(ev)
+        soc["ipfs://" + m], st["CURVE_" + m] = s_, t_
+        curves["CURVE_" + m] = {"price_sol": 3e-8, "v_sol": 40.0, "real_sol": 10, "complete": False, "mcap_sol": 30}
+        d.shadow[m]["t0"] -= 90
+
+    def tick(v):
+        for m in cases:
+            curves["CURVE_" + m].update(v_sol=v, price_sol=3e-8 * (v / 30) ** 2)
+        asyncio.run(d.cycle(b, b.launch_runners()))
+
+    tick(40.0)
+    tick(52.0)                         # 22 SOL in the curve; GOOD: 22 / 25 = 0.88 SOL a trade
+    assert {m for (sid, m) in d.pending if sid == "launch_best"} == {"GOOD"}
+    tick(52.5)
+    assert set(r.broker.positions) == {"GOOD"}
+    assert "Checklist passed: Telegram, X, website; 25 trades" in d.recent[0]["result"]
+    assert d.checks["BOTS"]["stats"]["trades"] == 400        # 22 SOL over 400 trades: bot-like, skipped
+
+
+def test_trade_stats_and_socials_parsing(monkeypatch):
+    import launch as launchmod
+
+    async def fake_post(url, body, timeout=10):
+        return 200, {"result": [{"slot": 105, "err": None}, {"slot": 101, "err": None}, {"slot": 100, "err": None},
+                                {"slot": 100, "err": None}, {"slot": 100, "err": None}, {"slot": 102, "err": {"x": 1}}]}
+
+    async def fake_get(url, timeout=4):
+        return (200, {"name": "x", "telegram": "https://t.me/x", "twitter": "", "website": "https://x.io"}) \
+            if "ipfs.io" in url else (0, None)
+
+    monkeypatch.setattr(launchmod, "post_json", fake_post)
+    monkeypatch.setattr(launchmod, "get_json", fake_get)
+    st = asyncio.run(launchmod.read_trade_stats("CURVE"))
+    assert st == {"trades": 4, "bundle": 2}                 # 5 good txs minus the create; 3 in slot 100
+    soc = asyncio.run(launchmod.read_socials("https://cf-ipfs.com/ipfs/QmABC"))
+    assert soc == {"telegram": True, "twitter": False, "website": True}
+    assert asyncio.run(launchmod.read_socials("")) is None
