@@ -145,6 +145,7 @@ class PerpBookRunner(ShortRunner):
         self.rules.position_size_pct = self.base.position_size_pct
         self.rules.max_open = self.base.max_open_positions
         self.rules.daily_loss_limit_pct = self.base.daily_loss_limit_pct
+        self.broker.base = self.base                      # trade size mode: % / SOL / dollars
         return self.base
 
     def to_state(self) -> dict:
@@ -237,8 +238,10 @@ class PerpBookRunner(ShortRunner):
                     self.status = f"Not trading: {why}"
                     break
                 px = b.prices.get(coin) or cs[-1].c
+                own = self.base.strategy_exits.get(self.spec.id, {})     # only exits you set for THIS strategy
                 await bot.open_short(self, coin, px, sig, side=side,
-                                     exits=(cfg["tp"], cfg["sl"], cfg["hold"] * CANDLE_MIN * 60))
+                                     exits=(own.get("tp") or cfg["tp"], own.get("sl") or cfg["sl"],
+                                            cfg["hold"] * CANDLE_MIN * 60))
         if watch:
             self.watch = watch
 

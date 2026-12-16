@@ -120,7 +120,9 @@ class ShortBook:
         return True, ""
 
     def open(self, coin: str, px: float, now: float, side: str = "short") -> Short:
-        size_sol = round(self.balance_sol * self.rules.position_size_pct / 100, 6)
+        from config import trade_size_sol
+        size_sol = (trade_size_sol(self.base, self.balance_sol, self.sol_usd) if getattr(self, "base", None)
+                    else round(self.balance_sol * self.rules.position_size_pct / 100, 6))
         notional = size_sol * self.sol_usd
         slip = self.rules.slippage_pct / 100
         fill = px * (1 - slip) if side == "short" else px * (1 + slip)    # always a slightly worse price
@@ -261,10 +263,11 @@ class ShortRunner:
         self.rules.position_size_pct = self.base.position_size_pct
         self.rules.max_open = self.base.max_open_positions
         self.rules.daily_loss_limit_pct = self.base.daily_loss_limit_pct
-        if self.base.all_take_profit_pct and self.base.all_take_profit_pct > 0:
-            self.rules.take_profit_pct = self.base.all_take_profit_pct
-        if self.base.all_stop_loss_pct and self.base.all_stop_loss_pct > 0:
-            self.rules.stop_loss_pct = self.base.all_stop_loss_pct
+        self.broker.base = self.base                      # trade size mode: % / SOL / dollars
+        from config import exits_for
+        tp, sl = exits_for(self.base, self.spec.id)
+        self.rules.take_profit_pct = tp or ShortRules.take_profit_pct
+        self.rules.stop_loss_pct = sl or ShortRules.stop_loss_pct
         return self.base
 
     # ---------- saved state ----------

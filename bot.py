@@ -23,7 +23,7 @@ from dataclasses import asdict, dataclass, field, replace
 import report
 import safety
 import strategy
-from config import Settings
+from config import Settings, exits_for
 from notify import Notifier
 from paper import PaperBroker
 from server import App
@@ -107,11 +107,12 @@ class Runner:
             s = replace(s, **self.book_tune)
         if self.exit_tune:
             s = replace(s, **self.exit_tune)
-        # your Settings win over everything: same exits for every strategy
-        if self.base.all_take_profit_pct and self.base.all_take_profit_pct > 0:
-            s = replace(s, take_profits=[(1 + self.base.all_take_profit_pct / 100, 1.0)])
-        if self.base.all_stop_loss_pct and self.base.all_stop_loss_pct > 0:
-            s = replace(s, stop_loss_pct=self.base.all_stop_loss_pct)
+        # your Settings win over everything: this strategy's own exits, else the shared ones
+        tp, sl = exits_for(self.base, self.spec.id)
+        if tp:
+            s = replace(s, take_profits=[(1 + tp / 100, 1.0)])
+        if sl:
+            s = replace(s, stop_loss_pct=sl)
         if hasattr(self, "broker"):
             self.broker.s = s
         return s

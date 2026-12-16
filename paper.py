@@ -4,7 +4,7 @@ from __future__ import annotations
 import time
 from datetime import datetime
 
-from config import Settings
+from config import Settings, trade_size_sol
 from strategy import Position
 
 
@@ -47,12 +47,14 @@ class PaperBroker:
             return False, "balance too low"
         return True, ""
 
-    def position_size_sol(self) -> float:
-        return round(self.balance_sol * self.s.position_size_pct / 100, 6)
+    def position_size_sol(self, sol_usd: float | None = None) -> float:
+        if sol_usd:
+            self.sol_usd = sol_usd
+        return trade_size_sol(self.s, self.balance_sol, getattr(self, "sol_usd", 0.0))
 
     def buy(self, mint: str, symbol: str, price_sol: float, sol_usd: float, liquidity_usd: float,
             size_sol: float | None = None, now: float | None = None) -> Position:
-        size_sol = size_sol or self.position_size_sol()
+        size_sol = size_sol or self.position_size_sol(sol_usd)
         size_sol = min(size_sol, self.balance_sol)
         impact = price_impact(size_sol * sol_usd, liquidity_usd)
         fee = size_sol * self.s.sim_fee_pct / 100

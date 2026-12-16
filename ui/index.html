@@ -197,6 +197,9 @@
   .field .help { color: var(--muted); font-size: 13px; margin: 2px 0 6px; }
   .field input { width: 100%; font: inherit; font-size: 17px; padding: 9px 12px; border: 1.5px solid var(--line); border-radius: 10px; background: #fff; color: var(--ink); }
   .field input:focus { border-color: var(--blue); outline: none; box-shadow: 0 0 0 3px var(--blue-soft); }
+  .field select { width: 100%; font: inherit; font-size: 17px; padding: 9px 12px; border: 1.5px solid var(--line); border-radius: 10px; background: #fff; color: var(--ink); }
+  .field select:focus { border-color: var(--blue); outline: none; box-shadow: 0 0 0 3px var(--blue-soft); }
+  .field[hidden], .exit-set[hidden] { display: none; }
   .save-bar { position: sticky; bottom: calc(var(--nav-h) + env(safe-area-inset-bottom) + 10px); display: flex; gap: 10px; margin-top: 16px; }
   .save-bar .btn { flex: 1; padding: 12px; font-size: 16px; }
   .danger-zone { margin-top: 28px; padding: 16px; }
@@ -739,8 +742,13 @@ async function loadSettings() {
     const fields = await api("/api/settings");
     const groups = {};
     fields.forEach((f) => (groups[f.group] = groups[f.group] || []).push(f));
-    $("settingsFields").innerHTML = Object.entries(groups).map(([g, fs]) => `
-      <h2>${esc(g)}</h2><div class="sheet group">${fs.map((f) => f.type === "bool" ? `
+    const exitFields = groups["Exits per strategy"] || [];
+    delete groups["Exits per strategy"];
+    const fieldHtml = (f) => f.type === "choice" ? `
+        <div class="field"><label for="f-${f.key}">${esc(f.label)}</label>
+          ${f.help ? `<div class="help">${esc(f.help)}</div>` : ""}
+          <select id="f-${f.key}" name="${f.key}">${f.options.map(([v, l]) => `<option value="${esc(v)}" ${v === f.value ? "selected" : ""}>${esc(l)}</option>`).join("")}</select>
+        </div>` : f.type === "bool" ? `
         <div class="field switch-row"><div class="txt"><label for="f-${f.key}">${esc(f.label)}</label>
           ${f.help ? `<div class="help">${esc(f.help)}</div>` : ""}</div>
           <span class="switch"><input type="checkbox" role="switch" id="f-${f.key}" name="${f.key}" ${f.value ? "checked" : ""}><span></span></span>
@@ -748,14 +756,40 @@ async function loadSettings() {
         <div class="field"><label for="f-${f.key}">${esc(f.label)}</label>
           ${f.help ? `<div class="help">${esc(f.help)}</div>` : ""}
           <input id="f-${f.key}" name="${f.key}" ${f.type === "number" ? 'inputmode="decimal"' : 'autocomplete="off" autocapitalize="off" spellcheck="false"'} value="${esc(f.value)}">
-        </div>`).join("")}</div>`).join("");
+        </div>`;
+    const byStrat = {};
+    exitFields.forEach((f) => (byStrat[f.strategy] = byStrat[f.strategy] || { name: f.strategy_name, fs: [] }).fs.push(f));
+    const exitsHtml = exitFields.length ? `<h2>Exits per strategy</h2><div class="sheet group">
+      <div class="field"><label for="exitPick">Strategy</label>
+        <div class="help">Pick a strategy and set its own take-profit and stop-loss. These win over the "every strategy" numbers above. Leave a box empty to use those instead.</div>
+        <select id="exitPick">${Object.entries(byStrat).map(([id, x]) => `<option value="${esc(id)}">${esc(x.name)}${x.fs.some((f) => f.value !== "") ? " (own exits set)" : ""}</option>`).join("")}</select></div>
+      ${Object.entries(byStrat).map(([id, x], i) => `<div class="exit-set" data-exits="${esc(id)}" ${i ? "hidden" : ""}>${x.fs.map((f) => `
+        <div class="field"><label for="f-${f.key}">${esc(f.label)}</label>
+          <input id="f-${f.key}" name="${f.key}" inputmode="decimal" placeholder="Use the shared setting" value="${esc(f.value)}"></div>`).join("")}</div>`).join("")}
+      </div>` : "";
+    $("settingsFields").innerHTML = Object.entries(groups).map(([g, fs]) => `
+      <h2>${esc(g)}</h2><div class="sheet group">${fs.map(fieldHtml).join("")}</div>`
+      + (g === "Exits for every strategy" ? exitsHtml : "")).join("")
+      + (groups["Exits for every strategy"] ? "" : exitsHtml);
+    const pick = $("exitPick");
+    if (pick) pick.addEventListener("change", () => {
+      document.querySelectorAll("[data-exits]").forEach((el) => { el.hidden = el.dataset.exits !== pick.value; });
+    });
+    const mode = $("f-TRADE_SIZE_MODE");
+    const showSize = () => {
+      const m = mode ? mode.value : "percent";
+      [["POSITION_SIZE_PCT", "percent"], ["TRADE_SIZE_SOL", "sol"], ["TRADE_SIZE_USD", "usd"]].forEach(([k, v]) => {
+        const el = $("f-" + k); if (el) el.closest(".field").hidden = m !== v;
+      });
+    };
+    if (mode) { mode.addEventListener("change", showSize); showSize(); }
     settingsLoaded = true;
   } catch (e) { $("settingsFields").innerHTML = `<div class="banner err">Couldn't load settings. ${esc(e.message)}</div>`; }
 }
 $("settingsForm").addEventListener("submit", async (e) => {
   e.preventDefault();
   const data = {};
-  e.target.querySelectorAll("input[name]").forEach((i) => { data[i.name] = i.type === "checkbox" ? (i.checked ? "1" : "0") : i.value; });
+  e.target.querySelectorAll("input[name], select[name]").forEach((i) => { data[i.name] = i.type === "checkbox" ? (i.checked ? "1" : "0") : i.value; });
   $("saveBtn").disabled = true;
   try { const r = await api("/api/settings", data); toast(r.message); }
   catch (err) { toast(err.message); }

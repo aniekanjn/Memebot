@@ -107,6 +107,12 @@ class Settings:
     launch_min_sol_per_trade: float = 0.3   # SOL raised per trade: a few large buys, not many small bot trades
     launch_max_bundle: int = 2              # buys in the creation slot besides the creator's (3+ = bundled launch)
     # rules from "Candlesticks, Fibonacci, and Chart Pattern Trading Tools": no trade without one of its patterns
+    # trade size: "percent" of the strategy's balance, a fixed amount of "sol", or a fixed amount of "usd"
+    trade_size_mode: str = "percent"
+    trade_size_sol: float = 0.5
+    trade_size_usd: float = 50.0
+    # exits for ONE strategy: {strategy id: {"tp": %, "sl": %}}; these win over the shared ones below
+    strategy_exits: dict = field(default_factory=dict)
     # your exits for EVERY strategy (0 = let each strategy use its own)
     all_take_profit_pct: float = 75.0
     all_stop_loss_pct: float = 15.0
@@ -167,6 +173,21 @@ class Settings:
         s.rug_liquidity_drop_pct = _f("RUG_LIQUIDITY_DROP_PCT", s.rug_liquidity_drop_pct)
         s.price_poll_sec = _i("PRICE_POLL_SEC", s.price_poll_sec)
         s.sim_fee_pct = _f("COST_PER_TRADE_PCT", s.sim_fee_pct)
+        s.trade_size_mode = (os.getenv("TRADE_SIZE_MODE") or s.trade_size_mode).strip().lower()
+        if s.trade_size_mode not in ("percent", "sol", "usd"):
+            s.trade_size_mode = "percent"
+        s.trade_size_sol = _f("TRADE_SIZE_SOL", s.trade_size_sol)
+        s.trade_size_usd = _f("TRADE_SIZE_USD", s.trade_size_usd)
+        s.strategy_exits = {}
+        for k, v in os.environ.items():
+            for prefix, part in (("EXIT_TP_", "tp"), ("EXIT_SL_", "sl")):
+                if k.startswith(prefix):
+                    try:
+                        num = float(v)
+                    except ValueError:
+                        continue
+                    if num > 0:
+                        s.strategy_exits.setdefault(k[len(prefix):].lower(), {})[part] = num
         s.all_take_profit_pct = _f("ALL_TAKE_PROFIT_PCT", s.all_take_profit_pct)
         s.all_stop_loss_pct = _f("ALL_STOP_LOSS_PCT", s.all_stop_loss_pct)
         s.book_rules = os.getenv("BOOK_RULES", "1").strip().lower() in ("1", "true", "yes", "on")
@@ -184,3 +205,22 @@ class Settings:
         if s.mode != "paper":
             raise SystemExit("Only MODE=paper is supported in this version.")
         return s
+
+
+def trade_size_sol(s: Settings, balance_sol: float, sol_usd: float) -> float:
+    """SOL to put into one trade, by your chosen trade-size mode, never more than the balance."""
+    if s.trade_size_mode == "sol":
+        size = s.trade_size_sol
+    elif s.trade_size_mode == "usd" and sol_usd > 0:
+        size = s.trade_size_usd / sol_usd
+    else:                                 # percent (also used until the SOL price is known)
+        size = balance_sol * s.position_size_pct / 100
+    return round(max(0.0, min(size, balance_sol)), 6)
+
+
+def exits_for(s: Settings, sid: str) -> tuple[float | None, float | None]:
+    """(take-profit %, stop-loss %) you set for this strategy, else the shared ones, else None."""
+    own = s.strategy_exits.get(sid, {})
+    tp = own.get("tp") or (s.all_take_profit_pct if s.all_take_profit_pct and s.all_take_profit_pct > 0 else None)
+    sl = own.get("sl") or (s.all_stop_loss_pct if s.all_stop_loss_pct and s.all_stop_loss_pct > 0 else None)
+    return tp, sl

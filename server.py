@@ -37,7 +37,11 @@ SETTINGS = [
      "Trading rules from the book"),
     ("BOOK_WAIT_SEC", "book_wait_sec", float, "How long a new coin may wait for a pattern (seconds)",
      "Launch strategies give up on a coin if no pattern from the book shows up in this time.", "Trading rules from the book"),
-    ("POSITION_SIZE_PCT", "position_size_pct", float, "Trade size (% of balance)", "How much of each strategy's balance one trade uses. Applies to every strategy, from the next trade.", "Money"),
+    ("TRADE_SIZE_MODE", "trade_size_mode", str, "Size each trade by",
+     "Applies to every strategy, from the next trade.", "Money"),
+    ("POSITION_SIZE_PCT", "position_size_pct", float, "Trade size (% of balance)", "How much of each strategy's balance one trade uses.", "Money"),
+    ("TRADE_SIZE_SOL", "trade_size_sol", float, "Trade size (SOL)", "The same amount of SOL in every trade (never more than the strategy has).", "Money"),
+    ("TRADE_SIZE_USD", "trade_size_usd", float, "Trade size (dollars)", "The same dollar amount in every trade, turned into SOL at the current SOL price.", "Money"),
     ("MAX_OPEN_POSITIONS", "max_open_positions", int, "Most trades open at once", "Per strategy. Applies to every strategy.", "Money"),
     ("DAILY_LOSS_LIMIT_PCT", "daily_loss_limit_pct", float, "Daily loss limit (%)", "Per strategy: no new trades for the rest of the day after losing this much. Applies to every strategy.", "Money"),
     ("STARTING_BALANCE_SOL", "starting_balance_sol", float, "Starting balance (SOL)", "Each strategy starts with this much. Only takes effect when you tap Reset paper accounts below.", "Money"),
@@ -120,7 +124,17 @@ class App:
             if attr == "take_profits":
                 val = _tp_to_text(val)
             ftype = "bool" if typ is bool else "text" if typ is str else "number"
-            out.append({"key": key, "label": label, "help": help_text, "group": group, "type": ftype, "value": val})
+            f = {"key": key, "label": label, "help": help_text, "group": group, "type": ftype, "value": val}
+            if key == "TRADE_SIZE_MODE":
+                f["type"], f["options"] = "choice", [["percent", "% of balance"], ["sol", "Fixed SOL"],
+                                                     ["usd", "Fixed dollars"]]
+            out.append(f)
+        for sp in STRATEGIES:                     # exits for one strategy (shown as a dropdown in the app)
+            own = s.strategy_exits.get(sp.id, {})
+            for part, label in (("tp", "Take-profit (%)"), ("sl", "Stop-loss (%)")):
+                out.append({"key": f"EXIT_{part.upper()}_{sp.id.upper()}", "label": label, "group": "Exits per strategy",
+                            "type": "number", "value": own.get(part, ""), "strategy": sp.id, "strategy_name": sp.name,
+                            "help": ""})
         return out
 
     def apply_settings(self, data: dict) -> tuple[bool, str]:
@@ -146,8 +160,29 @@ class App:
                         raise ValueError
             except ValueError:
                 return False, f"Check “{label}”: {raw or 'empty'} is not a valid value."
+            if key == "TRADE_SIZE_MODE" and val not in ("percent", "sol", "usd"):
+                return False, f"Check “{label}”: choose % of balance, SOL or dollars."
             parsed[key] = (attr, val, raw)
         from strategies import STRATEGIES
+        exits: dict[str, dict] = {k: dict(v) for k, v in s.strategy_exits.items()}
+        exit_raw: dict[str, str] = {}
+        for sp in STRATEGIES:
+            for part, word in (("tp", "Take-profit"), ("sl", "Stop-loss")):
+                key = f"EXIT_{part.upper()}_{sp.id.upper()}"
+                if key not in data:
+                    continue
+                raw = str(data[key]).strip()
+                try:
+                    num = float(raw) if raw else 0.0
+                    if num < 0 or (part == "sl" and num >= 100):
+                        raise ValueError
+                except ValueError:
+                    return False, f"Check {word} for {sp.name}: {raw} is not a valid value."
+                if num > 0:
+                    exits.setdefault(sp.id, {})[part] = num
+                else:
+                    exits.get(sp.id, {}).pop(part, None)
+                exit_raw[key] = f"{num:g}" if num > 0 else "0"
         toggles = {}
         for sp in STRATEGIES:
             key = f"STRATEGY_{sp.id.upper()}"
@@ -168,8 +203,10 @@ class App:
         self.bot.updater.auto = s.auto_update
         self.bot.notify.token = s.telegram_bot_token
         self.bot.notify.chat_id = s.telegram_chat_id
+        s.strategy_exits = {k: v for k, v in exits.items() if v}
         values = {k: v[2] for k, v in parsed.items()}
         values.update({k: "1" if on else "0" for k, (_sid, on) in toggles.items()})
+        values.update(exit_raw)
         update_env_file(self.env_path, values)
         return True, "Settings saved"
 

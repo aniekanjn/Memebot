@@ -1993,3 +1993,67 @@ def test_futures_strategy_trades_only_proven_sides(monkeypatch, tmp_path):
     snap = b.snapshot()
     assert snap["futures_book"]["status"].startswith("Trading long")
     assert any(p["side"] == "long" and p["next_tp"] == 1.04 for p in snap["positions"])
+
+
+def test_trade_size_modes():
+    from config import trade_size_sol
+    s = S(position_size_pct=10)
+    assert trade_size_sol(s, 5.0, 200.0) == 0.5                       # 10% of 5 SOL
+    s.trade_size_mode, s.trade_size_sol = "sol", 0.3
+    assert trade_size_sol(s, 5.0, 200.0) == 0.3
+    assert trade_size_sol(s, 0.2, 200.0) == 0.2                       # never more than the balance
+    s.trade_size_mode, s.trade_size_usd = "usd", 50
+    assert trade_size_sol(s, 5.0, 200.0) == 0.25                      # $50 at $200 a SOL
+    assert trade_size_sol(s, 5.0, 0.0) == 0.5                         # SOL price unknown yet: % instead
+
+
+def test_trade_size_reaches_every_strategy(tmp_path):
+    import bot as botmod
+    from server import App
+    b = botmod.Bot(S(db_path=str(tmp_path / "ts.db")))
+    app = App(b, env_path=str(tmp_path / ".env"))
+    ok, msg = app.apply_settings({"TRADE_SIZE_MODE": "usd", "TRADE_SIZE_USD": "40"})
+    assert ok, msg
+    r = b.runners["launch_momentum"]
+    r.settings()                                   # each cycle starts with this, as in the running bot
+    assert r.broker.position_size_sol(200.0) == 0.2
+    pos = r.broker.buy("M", "M", 1e-6, 200.0, 1e6)
+    assert abs(pos.cost_sol - 0.2) < 1e-9
+    fb = b.runners["futures_book"]
+    fb.settings()
+    fb.broker.sol_usd = 200.0
+    assert abs(fb.broker.open("WIF", 1.0, 0.0, side="long").collateral_sol - 0.2) < 1e-9
+    bad, msg = app.apply_settings({"TRADE_SIZE_MODE": "euros"})
+    assert not bad and "choose" in msg
+
+
+def test_exits_per_strategy(tmp_path, monkeypatch):
+    import bot as botmod
+    from config import Settings
+    from server import App
+    b = botmod.Bot(S(db_path=str(tmp_path / "ex2.db"), all_take_profit_pct=75.0, all_stop_loss_pct=15.0))
+    app = App(b, env_path=str(tmp_path / ".env"))
+    ok, msg = app.apply_settings({"EXIT_TP_LAUNCH_MOMENTUM": "20", "EXIT_SL_LAUNCH_MOMENTUM": "8",
+                                  "EXIT_TP_SHORT_MEMES": "12"})
+    assert ok, msg
+    m = b.runners["launch_momentum"].settings()
+    assert m.take_profits == [(1.2, 1.0)] and m.stop_loss_pct == 8                   # its own exits win
+    sc = b.runners["launch_scalp"].settings()
+    assert sc.take_profits == [(1.75, 1.0)] and sc.stop_loss_pct == 15               # the shared ones
+    sh = b.runners["short_memes"]
+    sh.settings()
+    assert (sh.rules.take_profit_pct, sh.rules.stop_loss_pct) == (12, 15)            # own TP, shared SL
+    fields = {f["key"]: f for f in app.settings_payload()}
+    assert fields["EXIT_TP_LAUNCH_MOMENTUM"]["value"] == 20 and fields["EXIT_SL_LAUNCH_SCALP"]["value"] == ""
+    # empty box: back to the shared setting
+    ok, _ = app.apply_settings({"EXIT_TP_LAUNCH_MOMENTUM": ""})
+    assert ok and b.runners["launch_momentum"].settings().take_profits == [(1.75, 1.0)]
+    assert not app.apply_settings({"EXIT_SL_LAUNCH_BEST": "150"})[0]
+    # saved settings come back after a restart
+    env = (tmp_path / ".env").read_text()
+    assert "EXIT_SL_LAUNCH_MOMENTUM=8" in env and "EXIT_TP_LAUNCH_MOMENTUM=0" in env
+    for k in [k for k in __import__("os").environ if k.startswith("EXIT_")]:
+        monkeypatch.delenv(k)
+    monkeypatch.chdir(tmp_path)
+    s2 = Settings.load()
+    assert s2.strategy_exits == {"launch_momentum": {"sl": 8.0}, "short_memes": {"tp": 12.0}}
